@@ -14,7 +14,7 @@ const app = express();
 const server = http.createServer(app);
 const port = process.env.PORT || 3000;
 
-const API_PREFIX = '/api_aguilera';
+const API_PREFIX = 'fluxcy';
 const VZLA_TZ = 'America/Caracas';
 const VZLA_LOCALE = 'es-VE';
 const SOCKET_PATH = process.env.SOCKET_IO_PATH || (API_PREFIX + '/socket.io');
@@ -90,6 +90,7 @@ function mapMeasurementForRealtime(record) {
     timestamp_hmi: record.timestamp_hmi instanceof Date
       ? record.timestamp_hmi.toISOString()
       : record.timestamp_hmi,
+    equipo_id: (record.equipo_id === null || record.equipo_id === undefined) ? 0 : record.equipo_id,
     pozo: record.pozo || null,
     qm_liq: record.qm_liq,
     qm_gas: record.qm_gas,
@@ -178,10 +179,18 @@ app.post(API_PREFIX + '/api/datos', async (req, res) => {
     if (!Array.isArray(payload)) payload = [payload];
 
     const defNum = (v) => v === null || v === undefined || isNaN(parseFloat(v)) ? null : parseFloat(v);
+    const defInt = (v, fallback = 0) => {
+      const parsed = parseInt(v, 10);
+      return Number.isFinite(parsed) ? parsed : fallback;
+    };
 
     const records = payload.map((body) => {
       return {
         timestamp_hmi: body.timestamp ? new Date(body.timestamp) : new Date(),
+        equipo_id: defInt(
+          body.equipo_id !== undefined ? body.equipo_id : body.Script_BG_device_id,
+          0
+        ),
         pozo: (body.pozo_1 || body.pozo || '').toString().trim(),
         qm_liq: defNum(body.qm_liq_1),
         qm_gas: defNum(body.qm_gas_1),
@@ -221,7 +230,7 @@ app.post(API_PREFIX + '/api/datos', async (req, res) => {
 
     const query = `
       INSERT INTO mediciones (
-        timestamp_hmi, pozo, qm_liq, qm_gas, total_liq, total_gas,
+        timestamp_hmi, equipo_id, pozo, qm_liq, qm_gas, total_liq, total_gas,
         densidad_liq, densidad_gas, densidad_lab, temp_liq, temp_gas,
         mA_pres_f_liq, pres_f_liq, mA_pres_f_gas, pres_f_gas,
         driv_gain_liq, driv_gain_gas, apr_valv, sept_valv,
@@ -233,7 +242,7 @@ app.post(API_PREFIX + '/api/datos', async (req, res) => {
     `;
 
     const values = records.map((r) => [
-      r.timestamp_hmi, r.pozo, r.qm_liq, r.qm_gas, r.total_liq, r.total_gas,
+      r.timestamp_hmi, r.equipo_id, r.pozo, r.qm_liq, r.qm_gas, r.total_liq, r.total_gas,
       r.densidad_liq, r.densidad_gas, r.densidad_lab, r.temp_liq, r.temp_gas,
       r.mA_pres_f_liq, r.pres_f_liq, r.mA_pres_f_gas, r.pres_f_gas,
       r.driv_gain_liq, r.driv_gain_gas, r.apr_valv, r.sept_valv,
