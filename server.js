@@ -14,7 +14,7 @@ const app = express();
 const server = http.createServer(app);
 const port = process.env.PORT || 3000;
 
-const API_PREFIX = 'fluxcy';
+const API_PREFIX = '/fluxcy';
 const VZLA_TZ = 'America/Caracas';
 const VZLA_LOCALE = 'es-VE';
 const SOCKET_PATH = process.env.SOCKET_IO_PATH || (API_PREFIX + '/socket.io');
