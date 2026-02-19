@@ -846,7 +846,7 @@ app.get(API_PREFIX + '/api/qm', async (req, res) => {
     // Query modificada: Se eliminÃƒÂ³ LIMIT y el parÃƒÂ¡metro ? correspondiente
     const query = `
       SELECT 
-        UNIX_TIMESTAMP(CONVERT_TZ(timestamp_hmi, '+00:00', '-00:00')) * 1000 AS time,
+        UNIX_TIMESTAMP(CONVERT_TZ(timestamp_hmi, '+00:00', '-01:00')) * 1000 AS time,
         qm_liq,
         qm_gas
       FROM mediciones
