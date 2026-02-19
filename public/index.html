@@ -365,7 +365,7 @@
       <div class="actions" style="margin-top:12px;">
         <button id="fetchAllBtn">Consultar todos</button>
         <button class="secondary" id="clearBtn">Limpiar resultados</button>
-        <span class="hint">Nota: los endpoints con rango usan la ventana seleccionada y `corrida-pozo` usa el mismo rango en formato `YYYY-MM-DD HH:mm:ss`.</span>
+        <span class="hint">Nota: los endpoints con rango usan la ventana seleccionada, `corrida-pozo` usa el mismo rango en formato `YYYY-MM-DD HH:mm:ss` y todas las consultas incluyen `equipo_id`.</span>
       </div>
     </section>
 
@@ -382,6 +382,10 @@
         <div class="field">
           <label for="corridaToTime">hasta</label>
           <input type="datetime-local" id="corridaToTime">
+        </div>
+        <div class="field">
+          <label for="equipoIdSelect">equipo_id</label>
+          <select id="equipoIdSelect"></select>
         </div>
         <div class="field">
           <label>&nbsp;</label>
@@ -408,6 +412,10 @@
 
   <script>
     const API_PREFIX = '/api_aguilera';
+    const EQUIPO_LABELS = {
+      1: 'Fluxcy 001',
+      2: 'Fluxcy 002(WellTech)'
+    };
 
     const ENDPOINTS = [
       { key: 'health', method: 'GET', path: '/health', title: 'Health check' },
@@ -415,6 +423,7 @@
       { key: 'realtime_status', method: 'GET', path: '/api/realtime/status', title: 'Estado realtime' },
       { key: 'realtime_bootstrap', method: 'GET', path: '/api/realtime/bootstrap', title: 'Bootstrap socket + ultimo' },
       { key: 'test_db', method: 'GET', path: '/api/test-db', title: 'Test DB (JSON)', headers: { Accept: 'application/json' } },
+      { key: 'equipos', method: 'GET', path: '/api/equipos', title: 'Equipos disponibles' },
       { key: 'ultimo', method: 'GET', path: '/api/datos/ultimo', title: 'Ultimo registro' },
       { key: 'databasefluxcy', method: 'GET', path: '/api/databasefluxcy', title: 'Serie databasefluxcy', params: ['from', 'to'] },
       { key: 'produccion', method: 'GET', path: '/api/produccion', title: 'Produccion', params: ['from', 'to', 'stepMin'] },
@@ -456,6 +465,70 @@
     const corridaDownloadStatus = document.getElementById('corridaDownloadStatus');
     const syncCorridaRangeBtn = document.getElementById('syncCorridaRangeBtn');
     const downloadCorridaCsvBtn = document.getElementById('downloadCorridaCsvBtn');
+    const equipoIdSelect = document.getElementById('equipoIdSelect');
+
+    function getEquipoLabel(equipoId) {
+      return EQUIPO_LABELS[equipoId] || ('Equipo ' + equipoId);
+    }
+
+    function normalizeEquipoIds(payload) {
+      const source = Array.isArray(payload)
+        ? payload
+        : payload && Array.isArray(payload.data)
+          ? payload.data
+          : [];
+
+      return source
+        .map(function (item) {
+          if (item && typeof item === 'object') return Number(item.equipo_id);
+          return Number(item);
+        })
+        .filter(function (item) {
+          return Number.isInteger(item) && item > 0;
+        });
+    }
+
+    function setEquipoOptions(equipoIds) {
+      const uniqueSorted = Array.from(new Set(equipoIds)).sort(function (a, b) { return a - b; });
+      const previous = Number(equipoIdSelect.value);
+
+      equipoIdSelect.innerHTML = '';
+      uniqueSorted.forEach(function (equipoId) {
+        const option = document.createElement('option');
+        option.value = String(equipoId);
+        option.textContent = getEquipoLabel(equipoId);
+        equipoIdSelect.appendChild(option);
+      });
+
+      if (uniqueSorted.length === 0) return;
+
+      if (Number.isInteger(previous) && uniqueSorted.includes(previous)) {
+        equipoIdSelect.value = String(previous);
+      } else {
+        equipoIdSelect.value = String(uniqueSorted[0]);
+      }
+    }
+
+    async function loadEquipoOptions() {
+      const fallbackIds = [1, 2];
+
+      try {
+        const response = await fetch(API_PREFIX + '/api/equipos', { method: 'GET' });
+        if (!response.ok) {
+          throw new Error('HTTP ' + response.status);
+        }
+
+        const payload = await response.json();
+        const equipoIds = normalizeEquipoIds(payload);
+        setEquipoOptions(equipoIds.length ? equipoIds : fallbackIds);
+        corridaDownloadStatus.textContent = 'Listo para descargar.';
+      } catch (error) {
+        setEquipoOptions(fallbackIds);
+        corridaDownloadStatus.textContent = 'No se pudo consultar equipos; usando opciones por defecto.';
+      } finally {
+        updateCorridaUrlPreview();
+      }
+    }
 
     function toIsoString(dateTimeLocal) {
       if (!dateTimeLocal) return '';
@@ -504,9 +577,11 @@
       const url = new URL(API_PREFIX + '/api/datos/corrida-pozo', window.location.origin);
       const fechaInicio = toSqlDateTime(corridaFromTimeInput.value);
       const fechaFin = toSqlDateTime(corridaToTimeInput.value);
+      const equipoId = (equipoIdSelect.value || '').trim();
 
       if (fechaInicio) url.searchParams.set('fechaInicio', fechaInicio);
       if (fechaFin) url.searchParams.set('fechaFin', fechaFin);
+      if (equipoId) url.searchParams.set('equipo_id', equipoId);
       return url;
     }
 
@@ -525,9 +600,15 @@
     async function downloadCorridaPozoCsv() {
       const fechaInicio = toSqlDateTime(corridaFromTimeInput.value);
       const fechaFin = toSqlDateTime(corridaToTimeInput.value);
+      const equipoId = (equipoIdSelect.value || '').trim();
 
       if (!fechaInicio || !fechaFin) {
         corridaDownloadStatus.textContent = 'Selecciona fecha inicial y final para descargar.';
+        return;
+      }
+
+      if (!equipoId) {
+        corridaDownloadStatus.textContent = 'Selecciona un equipo para descargar.';
         return;
       }
 
@@ -548,7 +629,7 @@
         const downloadUrl = URL.createObjectURL(payload);
         const link = document.createElement('a');
         link.href = downloadUrl;
-        link.download = 'corrida_pozo_20min_' + sanitizeFileStamp(corridaFromTimeInput.value) + '_a_' + sanitizeFileStamp(corridaToTimeInput.value) + '.csv';
+        link.download = 'corrida_pozo_20min_equipo_' + equipoId + '_' + sanitizeFileStamp(corridaFromTimeInput.value) + '_a_' + sanitizeFileStamp(corridaToTimeInput.value) + '.csv';
         document.body.appendChild(link);
         link.click();
         link.remove();
@@ -626,11 +707,16 @@
     function buildUrl(endpoint) {
       const url = new URL(API_PREFIX + endpoint.path, window.location.origin);
       const params = endpoint.params || [];
+      const equipoId = (equipoIdSelect.value || '').trim();
 
       const fromIso = toIsoString(fromTimeInput.value);
       const toIso = toIsoString(toTimeInput.value);
       const fechaInicio = toSqlDateTime(fromTimeInput.value);
       const fechaFin = toSqlDateTime(toTimeInput.value);
+
+      if (equipoId) {
+        url.searchParams.set('equipo_id', equipoId);
+      }
 
       params.forEach(function (paramName) {
         if (paramName === 'from' && fromIso) {
@@ -795,6 +881,8 @@
       downloadCorridaCsvBtn.addEventListener('click', downloadCorridaPozoCsv);
       corridaFromTimeInput.addEventListener('change', updateCorridaUrlPreview);
       corridaToTimeInput.addEventListener('change', updateCorridaUrlPreview);
+      equipoIdSelect.addEventListener('change', updateCorridaUrlPreview);
+      loadEquipoOptions();
     }
 
     init();

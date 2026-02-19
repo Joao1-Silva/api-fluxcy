@@ -24,6 +24,22 @@ function parsePositiveInt(rawValue, fallbackValue) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallbackValue;
 }
 
+function readRequiredEquipoId(req, res) {
+  const rawValue = req.query.equipo_id;
+  if (rawValue === undefined || rawValue === null || String(rawValue).trim() === '') {
+    res.status(400).json({ error: 'Falta query param equipo_id' });
+    return null;
+  }
+
+  const equipoId = parseInt(rawValue, 10);
+  if (!Number.isFinite(equipoId) || equipoId <= 0) {
+    res.status(400).json({ error: 'equipo_id invalido. Usa un entero positivo.' });
+    return null;
+  }
+
+  return equipoId;
+}
+
 const socketTransports = [];
 if (process.env.SOCKET_ALLOW_WEBSOCKET !== '0') socketTransports.push('websocket');
 if (process.env.SOCKET_ALLOW_POLLING !== '0') socketTransports.push('polling');
@@ -272,6 +288,9 @@ app.post(API_PREFIX + '/api/datos', async (req, res) => {
 
 app.get(API_PREFIX + '/api/databasefluxcy', async (req, res) => {
   try {
+    const equipoId = readRequiredEquipoId(req, res);
+    if (equipoId === null) return;
+
     const from = req.query.from || new Date(Date.now() - 24 * 3600000).toISOString();
     const to = req.query.to || new Date().toISOString();
 
@@ -317,6 +336,7 @@ const query = `
     AVG(vdf_cons) AS vdf_cons
   FROM mediciones 
   WHERE timestamp_hmi BETWEEN ? AND ?
+    AND equipo_id = ?
   
   -- Agrupamos por bloques de 5 minutos
   GROUP BY FLOOR(UNIX_TIMESTAMP(timestamp_hmi) / 300), pozo
@@ -326,13 +346,38 @@ const query = `
 `;
 
 
-    const [rows] = await pool.query(query, [from, to]);
+    const [rows] = await pool.query(query, [from, to, equipoId]);
 
     res.status(200).json(rows);
 
   } catch (error) {
     console.error('Ã¢ÂÅ’ Error en databasefluxcy:', error);
     res.status(500).json({ error: 'Error al obtener datos' });
+  }
+});
+
+app.get(API_PREFIX + '/api/equipos', async (req, res) => {
+  try {
+    const query = `
+      SELECT DISTINCT equipo_id
+      FROM mediciones
+      WHERE equipo_id IS NOT NULL
+      ORDER BY equipo_id ASC
+    `;
+
+    const [rows] = await pool.execute(query);
+    const data = rows
+      .map((row) => Number(row.equipo_id))
+      .filter((equipoId) => Number.isInteger(equipoId) && equipoId > 0)
+      .map((equipoId) => ({ equipo_id: equipoId }));
+
+    res.status(200).json({
+      total: data.length,
+      data
+    });
+  } catch (error) {
+    console.error('Error en /api/equipos:', error);
+    res.status(500).json({ error: 'Error al obtener equipos', details: error.message });
   }
 });
 
@@ -422,6 +467,9 @@ function calcularVentana(window, result) {
 
 app.get(API_PREFIX + '/api/produccion', async (req, res) => {
   try {
+    const equipoId = readRequiredEquipoId(req, res);
+    if (equipoId === null) return;
+
     const from = req.query.from;
     const to = req.query.to;
     let stepMin = parseInt(req.query.stepMin, 10);
@@ -441,10 +489,11 @@ app.get(API_PREFIX + '/api/produccion', async (req, res) => {
       WHERE timestamp_hmi BETWEEN
         CONVERT_TZ(?, '-01:00', '+00:00')
         AND CONVERT_TZ(?, '-01:00', '+00:00')
+        AND equipo_id = ?
       ORDER BY timestamp_hmi ASC
     `;
     
-    const [rows] = await pool.execute(query, [fromTime, toTime]);
+    const [rows] = await pool.execute(query, [fromTime, toTime, equipoId]);
 
     if (!rows || rows.length === 0) {
       return res.json({ series: [] });
@@ -507,6 +556,9 @@ app.get(API_PREFIX + '/api/produccion', async (req, res) => {
 
 app.get(API_PREFIX + '/api/datos/corrida-pozo', async (req, res) => {
   try {
+    const equipoId = readRequiredEquipoId(req, res);
+    if (equipoId === null) return;
+
     const { fechaInicio, fechaFin } = req.query;
     if (!fechaInicio || !fechaFin) return res.status(400).json({ error: 'Faltan fechas' });
     const fromTime = new Date(fechaInicio);
@@ -539,6 +591,7 @@ app.get(API_PREFIX + '/api/datos/corrida-pozo', async (req, res) => {
           ) AS rn
         FROM mediciones
         WHERE timestamp_hmi BETWEEN ? AND ?
+          AND equipo_id = ?
       )
       SELECT
         DATE_FORMAT(FROM_UNIXTIME(bucket_20min * 1200), '%Y-%m-%d %H:%i:%s') AS fecha_hora,
@@ -555,7 +608,7 @@ app.get(API_PREFIX + '/api/datos/corrida-pozo', async (req, res) => {
       ORDER BY bucket_20min ASC
     `;
 
-    const [rows] = await pool.execute(query, [fechaInicio, fechaFin]);
+    const [rows] = await pool.execute(query, [fechaInicio, fechaFin, equipoId]);
     if (!rows.length) return res.status(200).send('No hay datos');
 
     const formatNum = (value) => {
@@ -591,6 +644,9 @@ app.get(API_PREFIX + '/api/datos/corrida-pozo', async (req, res) => {
 
 app.get(API_PREFIX + '/api/realtime/bootstrap', async (req, res) => {
   try {
+    const equipoId = readRequiredEquipoId(req, res);
+    if (equipoId === null) return;
+
     const protocolFromProxy = (req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
     const protocol = protocolFromProxy || req.protocol || 'http';
     const host = req.get('host');
@@ -600,7 +656,10 @@ app.get(API_PREFIX + '/api/realtime/bootstrap', async (req, res) => {
     let latestError = null;
 
     try {
-      const [rows] = await pool.execute('SELECT * FROM mediciones ORDER BY timestamp_hmi DESC LIMIT 1');
+      const [rows] = await pool.execute(
+        'SELECT * FROM mediciones WHERE equipo_id = ? ORDER BY timestamp_hmi DESC LIMIT 1',
+        [equipoId]
+      );
       latest = rows.length ? mapMeasurementForRealtime(rows[0]) : null;
     } catch (dbError) {
       latestError = dbError.message;
@@ -660,7 +719,13 @@ app.get(API_PREFIX + '/api/realtime/status', function (req, res) {
 // ÃƒÅ¡ltimo registro (en vivo)
 app.get(API_PREFIX + '/api/datos/ultimo', async (req, res) => {
   try {
-    const exec = await pool.execute('SELECT * FROM mediciones ORDER BY fecha_creacion DESC LIMIT 1');
+    const equipoId = readRequiredEquipoId(req, res);
+    if (equipoId === null) return;
+
+    const exec = await pool.execute(
+      'SELECT * FROM mediciones WHERE equipo_id = ? ORDER BY fecha_creacion DESC LIMIT 1',
+      [equipoId]
+    );
     const rows = exec[0];
     if (!rows.length) {
       res.status(404).json({ message: 'Sin datos' });
@@ -764,6 +829,9 @@ function smoothEMA2(series, keys, alpha = 0.2) {
 // Ã¢Å“â€¦ Endpoint con LÃƒÂ³gica de Suavizado y Filtro de Outliers - Sin LÃƒÂ­mite
 app.get(API_PREFIX + '/api/qm', async (req, res) => {
   try {
+    const equipoId = readRequiredEquipoId(req, res);
+    if (equipoId === null) return;
+
     const from = req.query.from;
     const to = req.query.to;
     // Se elimina el uso de maxRows
@@ -783,11 +851,12 @@ app.get(API_PREFIX + '/api/qm', async (req, res) => {
         qm_gas
       FROM mediciones
       WHERE timestamp_hmi BETWEEN ? AND ?
+        AND equipo_id = ?
       ORDER BY timestamp_hmi ASC
     `;
 
     // EjecuciÃƒÂ³n de la consulta sin el parÃƒÂ¡metro maxRows
-    const [rows] = await pool.execute(query, [fromTime, toTime]);
+    const [rows] = await pool.execute(query, [fromTime, toTime, equipoId]);
 
     let series = rows;
 
@@ -839,6 +908,9 @@ app.get(API_PREFIX + '/api/qm', async (req, res) => {
 // Ã¢Å“â€¦ Endpoint optimizado para Grafana Infinity - Densidad (Sin lÃƒÂ­mite)
 app.get(API_PREFIX + '/api/rho', async (req, res) => {
   try {
+    const equipoId = readRequiredEquipoId(req, res);
+    if (equipoId === null) return;
+
     const from = req.query.from;
     const to = req.query.to;
 
@@ -860,11 +932,12 @@ app.get(API_PREFIX + '/api/rho', async (req, res) => {
       SELECT ${columns}
       FROM mediciones
       WHERE timestamp_hmi BETWEEN ? AND ?
+        AND equipo_id = ?
       ORDER BY timestamp_hmi ASC
     `;
 
     // Se ejecuta la consulta solo con los parÃƒÂ¡metros de tiempo
-    const [rows] = await pool.execute(query, [fromTime, toTime]);
+    const [rows] = await pool.execute(query, [fromTime, toTime, equipoId]);
 
     res.setHeader('Content-Type', 'application/json');
     res.json({
@@ -890,6 +963,9 @@ app.get(API_PREFIX + '/api/rho', async (req, res) => {
 // Endpoint optimizado para Grafana Infinity - clockmeter
 app.get(API_PREFIX + '/api/total', async (req, res) => {
   try {
+    const equipoId = readRequiredEquipoId(req, res);
+    if (equipoId === null) return;
+
     const query = `
       SELECT 
         UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
@@ -898,11 +974,12 @@ app.get(API_PREFIX + '/api/total', async (req, res) => {
         inv_liq AS vliq,
         inv_gas AS vgas
       FROM mediciones
+      WHERE equipo_id = ?
       ORDER BY timestamp_hmi DESC
       LIMIT 1
     `;
 
-    const [rows] = await pool.execute(query);
+    const [rows] = await pool.execute(query, [equipoId]);
 
     res.setHeader('Content-Type', 'application/json');
     res.json({
@@ -923,6 +1000,9 @@ app.get(API_PREFIX + '/api/total', async (req, res) => {
 // Ã¢Å“â€¦ Endpoint optimizado para Grafana Infinity - Fase Gaseosa (Sin lÃƒÂ­mite)
 app.get(API_PREFIX + '/api/vp', async (req, res) => {
   try {
+    const equipoId = readRequiredEquipoId(req, res);
+    if (equipoId === null) return;
+
     const from = req.query.from;
     const to = req.query.to;
 
@@ -945,12 +1025,13 @@ app.get(API_PREFIX + '/api/vp', async (req, res) => {
       SELECT ${columns}
       FROM mediciones
       WHERE timestamp_hmi BETWEEN ? AND ?
+        AND equipo_id = ?
         AND pres_f_gas IS NOT NULL
       ORDER BY timestamp_hmi ASC
     `;
 
     // Se ejecuta la consulta pasando solo los parÃƒÂ¡metros de tiempo
-    const [rows] = await pool.execute(query, [fromTime, toTime]);
+    const [rows] = await pool.execute(query, [fromTime, toTime, equipoId]);
 
     res.setHeader('Content-Type', 'application/json');
     res.json({
@@ -975,6 +1056,9 @@ app.get(API_PREFIX + '/api/vp', async (req, res) => {
 // Ã¢Å“â€¦ Endpoint optimizado para Grafana Infinity - Sin lÃƒÂ­mite de filas
 app.get(API_PREFIX + '/api/qmr', async (req, res) => {
   try {
+    const equipoId = readRequiredEquipoId(req, res);
+    if (equipoId === null) return;
+
     const from = req.query.from;
     const to = req.query.to;
 
@@ -997,12 +1081,13 @@ app.get(API_PREFIX + '/api/qmr', async (req, res) => {
       SELECT ${columns}
       FROM mediciones
       WHERE timestamp_hmi BETWEEN ? AND ?
+        AND equipo_id = ?
         AND qm_liq IS NOT NULL
       ORDER BY timestamp_hmi ASC
     `;
 
     // EjecuciÃƒÂ³n de la consulta sin el parÃƒÂ¡metro maxRows
-    const [rows] = await pool.execute(query, [fromTime, toTime]);
+    const [rows] = await pool.execute(query, [fromTime, toTime, equipoId]);
 
     res.setHeader('Content-Type', 'application/json');
     res.json({
@@ -1027,6 +1112,9 @@ app.get(API_PREFIX + '/api/qmr', async (req, res) => {
 
 app.get(API_PREFIX + '/api/pressures', async (req, res) => {
   try {
+    const equipoId = readRequiredEquipoId(req, res);
+    if (equipoId === null) return;
+
     const query = `
       SELECT 
         UNIX_TIMESTAMP(CONVERT_TZ(timestamp_hmi, '+00:00', '-01:00')) * 1000 AS time,
@@ -1035,11 +1123,12 @@ app.get(API_PREFIX + '/api/pressures', async (req, res) => {
         presion_linea,
         presion_macolla
       FROM mediciones
+      WHERE equipo_id = ?
       ORDER BY timestamp_hmi DESC
       LIMIT 1
     `;
 
-    const [rows] = await pool.execute(query);
+    const [rows] = await pool.execute(query, [equipoId]);
 
     res.json({
       meta: {
@@ -1063,6 +1152,9 @@ app.get(API_PREFIX + '/api/pressures', async (req, res) => {
 // Endpoint optimizado para Grafana Infinity - clockmeter
 app.get(API_PREFIX + '/api/rholiq', async (req, res) => {
   try {
+        const equipoId = readRequiredEquipoId(req, res);
+        if (equipoId === null) return;
+
         const query = `
             SELECT 
             UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
@@ -1071,12 +1163,13 @@ app.get(API_PREFIX + '/api/rholiq', async (req, res) => {
             pres_f_liq AS psi_liq,
             (pres_f_liq - pres_f_gas) AS delta_p
         FROM mediciones
+        WHERE equipo_id = ?
         ORDER BY timestamp_hmi DESC
         LIMIT 1
         `;
 
 
-    const [rows] = await pool.execute(query);
+    const [rows] = await pool.execute(query, [equipoId]);
 
     res.setHeader('Content-Type', 'application/json');
     res.json({
@@ -1095,16 +1188,20 @@ app.get(API_PREFIX + '/api/rholiq', async (req, res) => {
 
 app.get(API_PREFIX + '/api/densidadapi', async (req, res) => {
   try {
+    const equipoId = readRequiredEquipoId(req, res);
+    if (equipoId === null) return;
+
     const query = `
       SELECT 
         UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
         densidad_liq AS densidad
       FROM mediciones
+      WHERE equipo_id = ?
       ORDER BY timestamp_hmi DESC
       LIMIT 1
     `;
 
-    const [rows] = await pool.execute(query);
+    const [rows] = await pool.execute(query, [equipoId]);
 
     const RHO_W = 0.999016; // g/cmÃ‚Â³ @60Ã‚Â°F (ASTM/API)
     const data = rows.map(({ time, densidad }) => {
@@ -1137,6 +1234,9 @@ app.get(API_PREFIX + '/api/densidadapi', async (req, res) => {
 
 app.get(API_PREFIX + '/api/clockmeter_qm', async (req, res) => {
   try {
+    const equipoId = readRequiredEquipoId(req, res);
+    if (equipoId === null) return;
+
     // Tomamos los ÃƒÂºltimos 20 registros para calcular un EMA estable
     // y que la aguja del reloj muestre un valor suavizado en tiempo real
     const alpha = parseFloat(req.query.alpha || '0.05');
@@ -1148,11 +1248,12 @@ app.get(API_PREFIX + '/api/clockmeter_qm', async (req, res) => {
         qm_liq,
         qm_gas
       FROM mediciones
+      WHERE equipo_id = ?
       ORDER BY timestamp_hmi DESC
       LIMIT ?
     `;
 
-    const [rows] = await pool.execute(query, [limit]);
+    const [rows] = await pool.execute(query, [equipoId, limit]);
 
     if (rows.length === 0) {
       return res.json({ meta: { total: 0 }, data: [] });
@@ -1216,6 +1317,9 @@ app.get(API_PREFIX + '/api/clockmeter_qm', async (req, res) => {
 // Endpoint optimizado para Grafana Infinity - gasclockmeter
 app.get(API_PREFIX + '/api/clockmeter', async (req, res) => {
   try {
+    const equipoId = readRequiredEquipoId(req, res);
+    if (equipoId === null) return;
+
     const query = `
       SELECT 
         UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
@@ -1223,11 +1327,12 @@ app.get(API_PREFIX + '/api/clockmeter', async (req, res) => {
         temp_liq AS temp,
         pres_f_gas AS psi_gas
       FROM mediciones
+      WHERE equipo_id = ?
       ORDER BY timestamp_hmi DESC
       LIMIT 1
     `;
 
-    const [rows] = await pool.execute(query);
+    const [rows] = await pool.execute(query, [equipoId]);
 
     res.setHeader('Content-Type', 'application/json');
     res.json({
@@ -1246,15 +1351,19 @@ app.get(API_PREFIX + '/api/clockmeter', async (req, res) => {
 
 app.get(API_PREFIX + '/api/setpvalve', async (req, res) => {
   try {
+    const equipoId = readRequiredEquipoId(req, res);
+    if (equipoId === null) return;
+
     const query = `
       SELECT 
         UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
         sept_valv AS setpoint_valvula
       FROM mediciones
+      WHERE equipo_id = ?
       ORDER BY timestamp_hmi DESC
       LIMIT 1
     `;
-    const [rows] = await pool.execute(query);
+    const [rows] = await pool.execute(query, [equipoId]);
 
     res.json({
       meta: { tipo: 'setpvalve', descripcion: 'Setpoint de la vÃƒÂ¡lvula', total: rows.length },
@@ -1268,15 +1377,19 @@ app.get(API_PREFIX + '/api/setpvalve', async (req, res) => {
 
 app.get(API_PREFIX + '/api/possvalve', async (req, res) => {
   try {
+    const equipoId = readRequiredEquipoId(req, res);
+    if (equipoId === null) return;
+
     const query = `
       SELECT 
         UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
         apr_valv AS posicion_valvula
       FROM mediciones
+      WHERE equipo_id = ?
       ORDER BY timestamp_hmi DESC
       LIMIT 1
     `;
-    const [rows] = await pool.execute(query);
+    const [rows] = await pool.execute(query, [equipoId]);
 
     res.json({
       meta: { tipo: 'possvalve', descripcion: 'PosiciÃƒÂ³n actual de la vÃƒÂ¡lvula', total: rows.length },
@@ -1293,16 +1406,20 @@ const cToF = c => (c * 9) / 5 + 32;
 
 app.get(API_PREFIX + '/api/temp', async (req, res) => {
   try {
+    const equipoId = readRequiredEquipoId(req, res);
+    if (equipoId === null) return;
+
     const query = `
       SELECT 
         UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
         temp_liq AS temp_liquido,
         temp_gas AS temp_gas
       FROM mediciones
+      WHERE equipo_id = ?
       ORDER BY timestamp_hmi DESC
       LIMIT 1
     `;
-    const [rows] = await pool.execute(query);
+    const [rows] = await pool.execute(query, [equipoId]);
 
     const data = rows.map(({ time, temp_liquido, temp_gas }) => {
       const tl = Number(temp_liquido);
@@ -1364,16 +1481,20 @@ app.get(API_PREFIX + '/api/drivgain', async (req, res) => {
 // Endpoint para obtener el ÃƒÂºltimo valor de drive gain lÃƒÂ­quido y gas
 app.get(API_PREFIX + '/api/drivgain', async (req, res) => {
   try {
+    const equipoId = readRequiredEquipoId(req, res);
+    if (equipoId === null) return;
+
     const query = `
       SELECT 
         UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
         driv_gain_liq AS drive_gain_liquido,
         driv_gain_gas AS drive_gain_gas
       FROM mediciones
+      WHERE equipo_id = ?
       ORDER BY timestamp_hmi DESC
       LIMIT 1
     `;
-    const [rows] = await pool.execute(query);
+    const [rows] = await pool.execute(query, [equipoId]);
 
     res.json({
       meta: { tipo: 'drivgain', descripcion: 'Drive Gain lÃƒÂ­quido y gas', total: rows.length },
@@ -1389,6 +1510,9 @@ app.get(API_PREFIX + '/api/drivgain', async (req, res) => {
 
 app.get(API_PREFIX + '/api/bsw_lab_changes', async (req, res) => {
   try {
+    const equipoId = readRequiredEquipoId(req, res);
+    if (equipoId === null) return;
+
     const maxRows = parseInt(req.query.maxRows || '5000', 10);
 
     const query = `
@@ -1408,6 +1532,7 @@ app.get(API_PREFIX + '/api/bsw_lab_changes', async (req, res) => {
             LAG(timestamp_hmi) OVER (ORDER BY timestamp_hmi) AS prev_time
           FROM mediciones
           WHERE bsw_lab IS NOT NULL
+            AND equipo_id = ?
         ) AS sub
         WHERE 
           bsw_lab <> prev_bsw
@@ -1420,7 +1545,7 @@ app.get(API_PREFIX + '/api/bsw_lab_changes', async (req, res) => {
       ORDER BY m.timestamp_hmi DESC;
     `;
 
-    const [rows] = await pool.execute(query, [maxRows]);
+    const [rows] = await pool.execute(query, [equipoId, maxRows]);
 
     res.setHeader('Content-Type', 'application/json');
     res.json({
@@ -1443,6 +1568,9 @@ app.get(API_PREFIX + '/api/bsw_lab_changes', async (req, res) => {
 
 app.get(API_PREFIX + '/api/densidad_lab_changes', async (req, res) => {
   try {
+    const equipoId = readRequiredEquipoId(req, res);
+    if (equipoId === null) return;
+
     const maxRows = parseInt(req.query.maxRows || '5000', 10);
 
     const query = `
@@ -1462,6 +1590,7 @@ app.get(API_PREFIX + '/api/densidad_lab_changes', async (req, res) => {
             LAG(timestamp_hmi) OVER (ORDER BY timestamp_hmi) AS prev_time
           FROM mediciones
           WHERE densidad_lab IS NOT NULL
+            AND equipo_id = ?
         ) AS sub
         WHERE 
           densidad_lab <> prev_densidad
@@ -1474,7 +1603,7 @@ app.get(API_PREFIX + '/api/densidad_lab_changes', async (req, res) => {
       ORDER BY m.timestamp_hmi DESC;
     `;
 
-    const [rows] = await pool.execute(query, [maxRows]);
+    const [rows] = await pool.execute(query, [equipoId, maxRows]);
 
     res.setHeader('Content-Type', 'application/json');
     res.json({
