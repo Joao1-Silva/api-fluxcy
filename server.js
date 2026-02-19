@@ -40,6 +40,44 @@ function readRequiredEquipoId(req, res) {
   return equipoId;
 }
 
+function buildLocalTimeExpr(sourceColumn, targetTimezone, tableAlias) {
+  const prefix = tableAlias ? (tableAlias + '.') : '';
+  const sourceRef = prefix + sourceColumn;
+
+  if (targetTimezone === 'America/Caracas') {
+    return `COALESCE(CONVERT_TZ(${sourceRef}, '+00:00', 'America/Caracas'), CONVERT_TZ(${sourceRef}, '+00:00', '-04:00'))`;
+  }
+
+  return `CONVERT_TZ(${sourceRef}, '+00:00', '${targetTimezone}')`;
+}
+
+function getEquipoTimeConfig(equipoId) {
+  if (equipoId === 1) {
+    return {
+      sourceColumn: 'timestamp_hmi',
+      targetTimezone: '-01:00',
+      localExpr: buildLocalTimeExpr('timestamp_hmi', '-01:00'),
+      timezoneLabel: '+00:00 -> -01:00'
+    };
+  }
+
+  return {
+    sourceColumn: 'fecha_creacion',
+    targetTimezone: 'America/Caracas',
+    localExpr: buildLocalTimeExpr('fecha_creacion', 'America/Caracas'),
+    timezoneLabel: 'UTC -> America/Caracas'
+  };
+}
+
+function toIso(value) {
+  if (!value) return null;
+  if (value instanceof Date) return value.toISOString();
+
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return value;
+  return parsed.toISOString();
+}
+
 const socketTransports = [];
 if (process.env.SOCKET_ALLOW_WEBSOCKET !== '0') socketTransports.push('websocket');
 if (process.env.SOCKET_ALLOW_POLLING !== '0') socketTransports.push('polling');
@@ -103,9 +141,10 @@ function mapMeasurementForRealtime(record) {
   if (!record) return null;
 
   return {
-    timestamp_hmi: record.timestamp_hmi instanceof Date
-      ? record.timestamp_hmi.toISOString()
-      : record.timestamp_hmi,
+    timestamp_hmi: toIso(record.timestamp_hmi),
+    fecha_creacion: toIso(record.fecha_creacion),
+    fecha_local: record.fecha_local || null,
+    time_local: (record.time_local === null || record.time_local === undefined) ? null : Number(record.time_local),
     equipo_id: (record.equipo_id === null || record.equipo_id === undefined) ? 0 : record.equipo_id,
     pozo: record.pozo || null,
     qm_liq: record.qm_liq,
@@ -290,6 +329,7 @@ app.get(API_PREFIX + '/api/databasefluxcy', async (req, res) => {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
+    const timeConfig = getEquipoTimeConfig(equipoId);
 
     const from = req.query.from || new Date(Date.now() - 24 * 3600000).toISOString();
     const to = req.query.to || new Date().toISOString();
@@ -298,11 +338,11 @@ const query = `
   SELECT 
     -- Truncamos a nivel de minuto (segundos = 00)
     UNIX_TIMESTAMP(
-      DATE_FORMAT(timestamp_hmi, '%Y-%m-%d %H:%i:00')
+      DATE_FORMAT(${timeConfig.localExpr}, '%Y-%m-%d %H:%i:00')
     ) * 1000 AS time,
     
     -- Formato legible para tablas o depuraciÃƒÂ³n
-    DATE_FORMAT(timestamp_hmi, '%m-%d %H:%i') AS timestamp_short,
+    DATE_FORMAT(${timeConfig.localExpr}, '%m-%d %H:%i') AS timestamp_short,
     
     pozo, 
     AVG(qm_liq) AS qm_liq, 
@@ -335,13 +375,13 @@ const query = `
     AVG(vdf_amp) AS vdf_amp,
     AVG(vdf_cons) AS vdf_cons
   FROM mediciones 
-  WHERE timestamp_hmi BETWEEN ? AND ?
+  WHERE ${timeConfig.sourceColumn} BETWEEN ? AND ?
     AND equipo_id = ?
   
   -- Agrupamos por bloques de 5 minutos
-  GROUP BY FLOOR(UNIX_TIMESTAMP(timestamp_hmi) / 300), pozo
+  GROUP BY FLOOR(UNIX_TIMESTAMP(${timeConfig.localExpr}) / 300), pozo
   
-  ORDER BY timestamp_hmi DESC 
+  ORDER BY ${timeConfig.sourceColumn} DESC 
   LIMIT 2000
 `;
 
@@ -469,6 +509,7 @@ app.get(API_PREFIX + '/api/produccion', async (req, res) => {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
+    const timeConfig = getEquipoTimeConfig(equipoId);
 
     const from = req.query.from;
     const to = req.query.to;
@@ -482,15 +523,15 @@ app.get(API_PREFIX + '/api/produccion', async (req, res) => {
 
     const query = `
       SELECT
-        UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
+        UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
         total_liq,
         total_gas
       FROM mediciones
-      WHERE timestamp_hmi BETWEEN
+      WHERE ${timeConfig.sourceColumn} BETWEEN
         ?
         AND ?
         AND equipo_id = ?
-      ORDER BY timestamp_hmi ASC
+      ORDER BY ${timeConfig.sourceColumn} ASC
     `;
     
     const [rows] = await pool.execute(query, [fromTime, toTime, equipoId]);
@@ -558,6 +599,7 @@ app.get(API_PREFIX + '/api/datos/corrida-pozo', async (req, res) => {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
+    const timeConfig = getEquipoTimeConfig(equipoId);
 
     const { fechaInicio, fechaFin } = req.query;
     if (!fechaInicio || !fechaFin) return res.status(400).json({ error: 'Faltan fechas' });
@@ -575,8 +617,8 @@ app.get(API_PREFIX + '/api/datos/corrida-pozo', async (req, res) => {
     const query = `
       WITH muestras_20min AS (
         SELECT
-          FLOOR(UNIX_TIMESTAMP(timestamp_hmi) / 1200) AS bucket_20min,
-          timestamp_hmi,
+          FLOOR(UNIX_TIMESTAMP(${timeConfig.localExpr}) / 1200) AS bucket_20min,
+          ${timeConfig.localExpr} AS fecha_local,
           inv_liq,
           inv_gas,
           bsw_lab,
@@ -586,11 +628,11 @@ app.get(API_PREFIX + '/api/datos/corrida-pozo', async (req, res) => {
           pres_f_liq,
           diluente,
           ROW_NUMBER() OVER (
-            PARTITION BY FLOOR(UNIX_TIMESTAMP(timestamp_hmi) / 1200)
-            ORDER BY timestamp_hmi DESC
+            PARTITION BY FLOOR(UNIX_TIMESTAMP(${timeConfig.localExpr}) / 1200)
+            ORDER BY ${timeConfig.sourceColumn} DESC
           ) AS rn
         FROM mediciones
-        WHERE timestamp_hmi BETWEEN ? AND ?
+        WHERE ${timeConfig.localExpr} BETWEEN ? AND ?
           AND equipo_id = ?
       )
       SELECT
@@ -646,6 +688,7 @@ app.get(API_PREFIX + '/api/realtime/bootstrap', async (req, res) => {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
+    const timeConfig = getEquipoTimeConfig(equipoId);
 
     const protocolFromProxy = (req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
     const protocol = protocolFromProxy || req.protocol || 'http';
@@ -657,7 +700,16 @@ app.get(API_PREFIX + '/api/realtime/bootstrap', async (req, res) => {
 
     try {
       const [rows] = await pool.execute(
-        'SELECT * FROM mediciones WHERE equipo_id = ? ORDER BY timestamp_hmi DESC LIMIT 1',
+        `
+          SELECT
+            *,
+            DATE_FORMAT(${timeConfig.localExpr}, '%Y-%m-%d %H:%i:%s') AS fecha_local,
+            UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time_local
+          FROM mediciones
+          WHERE equipo_id = ?
+          ORDER BY ${timeConfig.sourceColumn} DESC
+          LIMIT 1
+        `,
         [equipoId]
       );
       latest = rows.length ? mapMeasurementForRealtime(rows[0]) : null;
@@ -721,11 +773,17 @@ app.get(API_PREFIX + '/api/datos/ultimo', async (req, res) => {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
+    const timeConfig = getEquipoTimeConfig(equipoId);
 
-    const exec = await pool.execute(
-      'SELECT * FROM mediciones WHERE equipo_id = ? ORDER BY fecha_creacion DESC LIMIT 1',
-      [equipoId]
-    );
+    const exec = await pool.execute(`
+      SELECT
+        *,
+        UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time_local
+      FROM mediciones
+      WHERE equipo_id = ?
+      ORDER BY ${timeConfig.sourceColumn} DESC
+      LIMIT 1
+    `, [equipoId]);
     const rows = exec[0];
     if (!rows.length) {
       res.status(404).json({ message: 'Sin datos' });
@@ -831,6 +889,7 @@ app.get(API_PREFIX + '/api/qm', async (req, res) => {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
+    const timeConfig = getEquipoTimeConfig(equipoId);
 
     const from = req.query.from;
     const to = req.query.to;
@@ -846,13 +905,13 @@ app.get(API_PREFIX + '/api/qm', async (req, res) => {
     // Query modificada: Se eliminÃƒÂ³ LIMIT y el parÃƒÂ¡metro ? correspondiente
     const query = `
       SELECT 
-        TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', timestamp_hmi) * 1000 AS time,
+        UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
         qm_liq,
         qm_gas
       FROM mediciones
-      WHERE timestamp_hmi BETWEEN ? AND ?
+      WHERE ${timeConfig.sourceColumn} BETWEEN ? AND ?
         AND equipo_id = ?
-      ORDER BY timestamp_hmi ASC
+      ORDER BY ${timeConfig.sourceColumn} ASC
     `;
 
     // EjecuciÃƒÂ³n de la consulta sin el parÃƒÂ¡metro maxRows
@@ -889,7 +948,8 @@ app.get(API_PREFIX + '/api/qm', async (req, res) => {
       meta: {
         smooth,
         alpha: smooth ? alpha : null,
-        total_records: series.length
+        total_records: series.length,
+        timezone: timeConfig.timezoneLabel
       },
       series
     });
@@ -909,6 +969,7 @@ app.get(API_PREFIX + '/api/rho', async (req, res) => {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
+    const timeConfig = getEquipoTimeConfig(equipoId);
 
     const from = req.query.from;
     const to = req.query.to;
@@ -920,8 +981,8 @@ app.get(API_PREFIX + '/api/rho', async (req, res) => {
     const diffHours = Math.abs(toTime - fromTime) / 36e5;
 
     const columns = `
-      UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
-      DATE_FORMAT(timestamp_hmi, '%Y-%m-%dT%H:%i:%sZ') AS fecha_creacion_iso,
+      UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
+      DATE_FORMAT(${timeConfig.sourceColumn}, '%Y-%m-%dT%H:%i:%sZ') AS fecha_creacion_iso,
       densidad_liq AS rho_liq,
       densidad_gas AS rho_gas
     `;
@@ -930,9 +991,9 @@ app.get(API_PREFIX + '/api/rho', async (req, res) => {
     const query = `
       SELECT ${columns}
       FROM mediciones
-      WHERE timestamp_hmi BETWEEN ? AND ?
+      WHERE ${timeConfig.sourceColumn} BETWEEN ? AND ?
         AND equipo_id = ?
-      ORDER BY timestamp_hmi ASC
+      ORDER BY ${timeConfig.sourceColumn} ASC
     `;
 
     // Se ejecuta la consulta solo con los parÃƒÂ¡metros de tiempo
@@ -944,7 +1005,8 @@ app.get(API_PREFIX + '/api/rho', async (req, res) => {
         rango_horas: diffHours.toFixed(2),
         total: rows.length,
         desde: fromTime.toISOString(),
-        hasta: toTime.toISOString()
+        hasta: toTime.toISOString(),
+        timezone: timeConfig.timezoneLabel
       },
       series: rows
     });
@@ -964,17 +1026,18 @@ app.get(API_PREFIX + '/api/total', async (req, res) => {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
+    const timeConfig = getEquipoTimeConfig(equipoId);
 
     const query = `
       SELECT 
-        UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
+        UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
         total_liq AS totalliq,
         total_gas AS totalgas,
         inv_liq AS vliq,
         inv_gas AS vgas
       FROM mediciones
       WHERE equipo_id = ?
-      ORDER BY timestamp_hmi DESC
+      ORDER BY ${timeConfig.sourceColumn} DESC
       LIMIT 1
     `;
 
@@ -985,7 +1048,8 @@ app.get(API_PREFIX + '/api/total', async (req, res) => {
       meta: {
         tipo: 'clockmeter',
         total: rows.length,
-        descripcion: 'ÃƒÅ¡ltima lectura'
+        descripcion: 'ÃƒÅ¡ltima lectura',
+        timezone: timeConfig.timezoneLabel
       },
       data: rows
     });
@@ -1001,6 +1065,7 @@ app.get(API_PREFIX + '/api/vp', async (req, res) => {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
+    const timeConfig = getEquipoTimeConfig(equipoId);
 
     const from = req.query.from;
     const to = req.query.to;
@@ -1011,8 +1076,8 @@ app.get(API_PREFIX + '/api/vp', async (req, res) => {
     const diffHours = Math.abs(toTime - fromTime) / 36e5;
 
     const columns = `
-      UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
-      DATE_FORMAT(timestamp_hmi, '%Y-%m-%dT%H:%i:%sZ') AS fecha_creacion_iso,
+      UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
+      DATE_FORMAT(${timeConfig.sourceColumn}, '%Y-%m-%dT%H:%i:%sZ') AS fecha_creacion_iso,
       temp_liq AS temp_liq,
       temp_gas AS temp_gas,
       pres_f_gas AS psi_gas,
@@ -1023,10 +1088,10 @@ app.get(API_PREFIX + '/api/vp', async (req, res) => {
     const query = `
       SELECT ${columns}
       FROM mediciones
-      WHERE timestamp_hmi BETWEEN ? AND ?
+      WHERE ${timeConfig.sourceColumn} BETWEEN ? AND ?
         AND equipo_id = ?
         AND pres_f_gas IS NOT NULL
-      ORDER BY timestamp_hmi ASC
+      ORDER BY ${timeConfig.sourceColumn} ASC
     `;
 
     // Se ejecuta la consulta pasando solo los parÃƒÂ¡metros de tiempo
@@ -1038,7 +1103,8 @@ app.get(API_PREFIX + '/api/vp', async (req, res) => {
         rango_horas: diffHours.toFixed(2),
         total: rows.length,
         desde: fromTime.toISOString(),
-        hasta: toTime.toISOString()
+        hasta: toTime.toISOString(),
+        timezone: timeConfig.timezoneLabel
       },
       series: rows
     });
@@ -1057,6 +1123,7 @@ app.get(API_PREFIX + '/api/qmr', async (req, res) => {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
+    const timeConfig = getEquipoTimeConfig(equipoId);
 
     const from = req.query.from;
     const to = req.query.to;
@@ -1069,8 +1136,8 @@ app.get(API_PREFIX + '/api/qmr', async (req, res) => {
 
     // Columnas a consultar
     const columns = `
-      UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
-      DATE_FORMAT(timestamp_hmi, '%Y-%m-%dT%H:%i:%sZ') AS fecha_creacion_iso,
+      UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
+      DATE_FORMAT(${timeConfig.sourceColumn}, '%Y-%m-%dT%H:%i:%sZ') AS fecha_creacion_iso,
       qm_liq,
       qm_gas
     `;
@@ -1079,10 +1146,10 @@ app.get(API_PREFIX + '/api/qmr', async (req, res) => {
     const query = `
       SELECT ${columns}
       FROM mediciones
-      WHERE timestamp_hmi BETWEEN ? AND ?
+      WHERE ${timeConfig.sourceColumn} BETWEEN ? AND ?
         AND equipo_id = ?
         AND qm_liq IS NOT NULL
-      ORDER BY timestamp_hmi ASC
+      ORDER BY ${timeConfig.sourceColumn} ASC
     `;
 
     // EjecuciÃƒÂ³n de la consulta sin el parÃƒÂ¡metro maxRows
@@ -1094,7 +1161,8 @@ app.get(API_PREFIX + '/api/qmr', async (req, res) => {
         rango_horas: diffHours.toFixed(2),
         total: rows.length,
         desde: fromTime.toISOString(),
-        hasta: toTime.toISOString()
+        hasta: toTime.toISOString(),
+        timezone: timeConfig.timezoneLabel
       },
       series: rows
     });
@@ -1113,17 +1181,18 @@ app.get(API_PREFIX + '/api/pressures', async (req, res) => {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
+    const timeConfig = getEquipoTimeConfig(equipoId);
 
     const query = `
       SELECT 
-        UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
+        UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
         presion_cabezal,
         presion_casing,
         presion_linea,
         presion_macolla
       FROM mediciones
       WHERE equipo_id = ?
-      ORDER BY timestamp_hmi DESC
+      ORDER BY ${timeConfig.sourceColumn} DESC
       LIMIT 1
     `;
 
@@ -1133,7 +1202,8 @@ app.get(API_PREFIX + '/api/pressures', async (req, res) => {
       meta: {
         tipo: 'pressures',
         descripcion: 'Presiones actuales del pozo',
-        total: rows.length
+        total: rows.length,
+        timezone: timeConfig.timezoneLabel
       },
       data: rows
     });
@@ -1153,17 +1223,18 @@ app.get(API_PREFIX + '/api/rholiq', async (req, res) => {
   try {
         const equipoId = readRequiredEquipoId(req, res);
         if (equipoId === null) return;
+        const timeConfig = getEquipoTimeConfig(equipoId);
 
         const query = `
             SELECT 
-            UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
+            UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
             densidad_liq AS densidad,
             pres_f_gas AS psi_gas,
             pres_f_liq AS psi_liq,
             (pres_f_liq - pres_f_gas) AS delta_p
         FROM mediciones
         WHERE equipo_id = ?
-        ORDER BY timestamp_hmi DESC
+        ORDER BY ${timeConfig.sourceColumn} DESC
         LIMIT 1
         `;
 
@@ -1175,7 +1246,8 @@ app.get(API_PREFIX + '/api/rholiq', async (req, res) => {
       meta: {
         tipo: 'clockmeter',
         total: rows.length,
-        descripcion: 'ÃƒÅ¡ltima lectura para relojes de presiÃƒÂ³n y corriente'
+        descripcion: 'ÃƒÅ¡ltima lectura para relojes de presiÃƒÂ³n y corriente',
+        timezone: timeConfig.timezoneLabel
       },
       data: rows
     });
@@ -1189,14 +1261,15 @@ app.get(API_PREFIX + '/api/densidadapi', async (req, res) => {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
+    const timeConfig = getEquipoTimeConfig(equipoId);
 
     const query = `
       SELECT 
-        UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
+        UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
         densidad_liq AS densidad
       FROM mediciones
       WHERE equipo_id = ?
-      ORDER BY timestamp_hmi DESC
+      ORDER BY ${timeConfig.sourceColumn} DESC
       LIMIT 1
     `;
 
@@ -1221,7 +1294,8 @@ app.get(API_PREFIX + '/api/densidadapi', async (req, res) => {
       meta: {
         tipo: 'densidadapi',
         total: data.length,
-        descripcion: 'ÃƒÅ¡ltima lectura convertida de densidad (g/cmÃ‚Â³) a grados API @60Ã‚Â°F'
+        descripcion: 'ÃƒÅ¡ltima lectura convertida de densidad (g/cmÃ‚Â³) a grados API @60Ã‚Â°F',
+        timezone: timeConfig.timezoneLabel
       },
       data
     });
@@ -1235,6 +1309,7 @@ app.get(API_PREFIX + '/api/clockmeter_qm', async (req, res) => {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
+    const timeConfig = getEquipoTimeConfig(equipoId);
 
     // Tomamos los ÃƒÂºltimos 20 registros para calcular un EMA estable
     // y que la aguja del reloj muestre un valor suavizado en tiempo real
@@ -1243,12 +1318,12 @@ app.get(API_PREFIX + '/api/clockmeter_qm', async (req, res) => {
 
     const query = `
       SELECT 
-        UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
+        UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
         qm_liq,
         qm_gas
       FROM mediciones
       WHERE equipo_id = ?
-      ORDER BY timestamp_hmi DESC
+      ORDER BY ${timeConfig.sourceColumn} DESC
       LIMIT ?
     `;
 
@@ -1295,7 +1370,8 @@ app.get(API_PREFIX + '/api/clockmeter_qm', async (req, res) => {
         tipo: 'clockmeter_qm',
         descripcion: 'Caudales suavizados para relojes (Gauge)',
         alpha: alpha,
-        total: 1
+        total: 1,
+        timezone: timeConfig.timezoneLabel
       },
       data: [{
         time: smoothedResult.time,
@@ -1318,16 +1394,17 @@ app.get(API_PREFIX + '/api/clockmeter', async (req, res) => {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
+    const timeConfig = getEquipoTimeConfig(equipoId);
 
     const query = `
       SELECT 
-        UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
+        UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
         pres_f_liq AS psi_liq,
         temp_liq AS temp,
         pres_f_gas AS psi_gas
       FROM mediciones
       WHERE equipo_id = ?
-      ORDER BY timestamp_hmi DESC
+      ORDER BY ${timeConfig.sourceColumn} DESC
       LIMIT 1
     `;
 
@@ -1338,7 +1415,8 @@ app.get(API_PREFIX + '/api/clockmeter', async (req, res) => {
       meta: {
         tipo: 'clockmeter',
         descripcion: 'ÃƒÅ¡ltima lectura para relojes de gas (presiÃƒÂ³n)',
-        total: rows.length
+        total: rows.length,
+        timezone: timeConfig.timezoneLabel
       },
       data: rows
     });
@@ -1352,20 +1430,21 @@ app.get(API_PREFIX + '/api/setpvalve', async (req, res) => {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
+    const timeConfig = getEquipoTimeConfig(equipoId);
 
     const query = `
       SELECT 
-        UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
+        UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
         sept_valv AS setpoint_valvula
       FROM mediciones
       WHERE equipo_id = ?
-      ORDER BY timestamp_hmi DESC
+      ORDER BY ${timeConfig.sourceColumn} DESC
       LIMIT 1
     `;
     const [rows] = await pool.execute(query, [equipoId]);
 
     res.json({
-      meta: { tipo: 'setpvalve', descripcion: 'Setpoint de la vÃƒÂ¡lvula', total: rows.length },
+      meta: { tipo: 'setpvalve', descripcion: 'Setpoint de la vÃƒÂ¡lvula', total: rows.length, timezone: timeConfig.timezoneLabel },
       data: rows
     });
   } catch (error) {
@@ -1378,20 +1457,21 @@ app.get(API_PREFIX + '/api/possvalve', async (req, res) => {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
+    const timeConfig = getEquipoTimeConfig(equipoId);
 
     const query = `
       SELECT 
-        UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
+        UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
         apr_valv AS posicion_valvula
       FROM mediciones
       WHERE equipo_id = ?
-      ORDER BY timestamp_hmi DESC
+      ORDER BY ${timeConfig.sourceColumn} DESC
       LIMIT 1
     `;
     const [rows] = await pool.execute(query, [equipoId]);
 
     res.json({
-      meta: { tipo: 'possvalve', descripcion: 'PosiciÃƒÂ³n actual de la vÃƒÂ¡lvula', total: rows.length },
+      meta: { tipo: 'possvalve', descripcion: 'PosiciÃƒÂ³n actual de la vÃƒÂ¡lvula', total: rows.length, timezone: timeConfig.timezoneLabel },
       data: rows
     });
   } catch (error) {
@@ -1407,15 +1487,16 @@ app.get(API_PREFIX + '/api/temp', async (req, res) => {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
+    const timeConfig = getEquipoTimeConfig(equipoId);
 
     const query = `
       SELECT 
-        UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
+        UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
         temp_liq AS temp_liquido,
         temp_gas AS temp_gas
       FROM mediciones
       WHERE equipo_id = ?
-      ORDER BY timestamp_hmi DESC
+      ORDER BY ${timeConfig.sourceColumn} DESC
       LIMIT 1
     `;
     const [rows] = await pool.execute(query, [equipoId]);
@@ -1434,7 +1515,7 @@ app.get(API_PREFIX + '/api/temp', async (req, res) => {
 
     res.setHeader('Content-Type', 'application/json');
     res.json({
-      meta: { tipo: 'temp', descripcion: 'Temperatura del lÃƒÂ­quido y gas (Ã‚Â°F)', total: data.length },
+      meta: { tipo: 'temp', descripcion: 'Temperatura del lÃƒÂ­quido y gas (Ã‚Â°F)', total: data.length, timezone: timeConfig.timezoneLabel },
       data
     });
   } catch (error) {
@@ -1482,21 +1563,22 @@ app.get(API_PREFIX + '/api/drivgain', async (req, res) => {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
+    const timeConfig = getEquipoTimeConfig(equipoId);
 
     const query = `
       SELECT 
-        UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
+        UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
         driv_gain_liq AS drive_gain_liquido,
         driv_gain_gas AS drive_gain_gas
       FROM mediciones
       WHERE equipo_id = ?
-      ORDER BY timestamp_hmi DESC
+      ORDER BY ${timeConfig.sourceColumn} DESC
       LIMIT 1
     `;
     const [rows] = await pool.execute(query, [equipoId]);
 
     res.json({
-      meta: { tipo: 'drivgain', descripcion: 'Drive Gain lÃƒÂ­quido y gas', total: rows.length },
+      meta: { tipo: 'drivgain', descripcion: 'Drive Gain lÃƒÂ­quido y gas', total: rows.length, timezone: timeConfig.timezoneLabel },
       data: rows
     });
   } catch (error) {
@@ -1511,13 +1593,15 @@ app.get(API_PREFIX + '/api/bsw_lab_changes', async (req, res) => {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
+    const timeConfig = getEquipoTimeConfig(equipoId);
+    const localExprMain = buildLocalTimeExpr(timeConfig.sourceColumn, timeConfig.targetTimezone, 'm');
 
     const maxRows = parseInt(req.query.maxRows || '5000', 10);
 
     const query = `
       SELECT 
-        UNIX_TIMESTAMP(m.timestamp_hmi) * 1000 AS time,
-        DATE_FORMAT(m.timestamp_hmi, '%Y-%m-%d %H:%i:%s') AS fecha_local,
+        UNIX_TIMESTAMP(${localExprMain}) * 1000 AS time,
+        DATE_FORMAT(${localExprMain}, '%Y-%m-%d %H:%i:%s') AS fecha_local,
         m.bsw_lab
       FROM mediciones m
       JOIN (
@@ -1526,22 +1610,22 @@ app.get(API_PREFIX + '/api/bsw_lab_changes', async (req, res) => {
           SELECT 
             id,
             bsw_lab,
-            timestamp_hmi,
-            LAG(bsw_lab) OVER (ORDER BY timestamp_hmi) AS prev_bsw,
-            LAG(timestamp_hmi) OVER (ORDER BY timestamp_hmi) AS prev_time
+            ${timeConfig.sourceColumn} AS source_time,
+            LAG(bsw_lab) OVER (ORDER BY ${timeConfig.sourceColumn}) AS prev_bsw,
+            LAG(${timeConfig.sourceColumn}) OVER (ORDER BY ${timeConfig.sourceColumn}) AS prev_time
           FROM mediciones
           WHERE bsw_lab IS NOT NULL
             AND equipo_id = ?
         ) AS sub
         WHERE 
           bsw_lab <> prev_bsw
-          OR TIMESTAMPDIFF(HOUR, prev_time, timestamp_hmi) >= 1
-        GROUP BY timestamp_hmi
-        ORDER BY timestamp_hmi DESC
+          OR TIMESTAMPDIFF(HOUR, prev_time, source_time) >= 1
+        GROUP BY source_time
+        ORDER BY source_time DESC
         LIMIT ?
       ) AS filtrado
       ON m.id = filtrado.id
-      ORDER BY m.timestamp_hmi DESC;
+      ORDER BY m.${timeConfig.sourceColumn} DESC;
     `;
 
     const [rows] = await pool.execute(query, [equipoId, maxRows]);
@@ -1551,7 +1635,7 @@ app.get(API_PREFIX + '/api/bsw_lab_changes', async (req, res) => {
       meta: {
         descripcion: 'HistÃƒÂ³rico de BSW Lab (cambios o lecturas con diferencia >= 1h)',
         total: rows.length,
-        timezone: 'sin conversion',
+        timezone: timeConfig.timezoneLabel,
         orden: 'ASC'
       },
       data: rows,
@@ -1569,13 +1653,15 @@ app.get(API_PREFIX + '/api/densidad_lab_changes', async (req, res) => {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
+    const timeConfig = getEquipoTimeConfig(equipoId);
+    const localExprMain = buildLocalTimeExpr(timeConfig.sourceColumn, timeConfig.targetTimezone, 'm');
 
     const maxRows = parseInt(req.query.maxRows || '5000', 10);
 
     const query = `
       SELECT 
-        UNIX_TIMESTAMP(m.timestamp_hmi) * 1000 AS time,
-        DATE_FORMAT(m.timestamp_hmi, '%Y-%m-%d %H:%i:%s') AS fecha_local,
+        UNIX_TIMESTAMP(${localExprMain}) * 1000 AS time,
+        DATE_FORMAT(${localExprMain}, '%Y-%m-%d %H:%i:%s') AS fecha_local,
         m.densidad_lab
       FROM mediciones m
       JOIN (
@@ -1584,22 +1670,22 @@ app.get(API_PREFIX + '/api/densidad_lab_changes', async (req, res) => {
           SELECT 
             id,
             densidad_lab,
-            timestamp_hmi,
-            LAG(densidad_lab) OVER (ORDER BY timestamp_hmi) AS prev_densidad,
-            LAG(timestamp_hmi) OVER (ORDER BY timestamp_hmi) AS prev_time
+            ${timeConfig.sourceColumn} AS source_time,
+            LAG(densidad_lab) OVER (ORDER BY ${timeConfig.sourceColumn}) AS prev_densidad,
+            LAG(${timeConfig.sourceColumn}) OVER (ORDER BY ${timeConfig.sourceColumn}) AS prev_time
           FROM mediciones
           WHERE densidad_lab IS NOT NULL
             AND equipo_id = ?
         ) AS sub
         WHERE 
           densidad_lab <> prev_densidad
-          OR TIMESTAMPDIFF(HOUR, prev_time, timestamp_hmi) >= 1
-        GROUP BY timestamp_hmi
-        ORDER BY timestamp_hmi DESC
+          OR TIMESTAMPDIFF(HOUR, prev_time, source_time) >= 1
+        GROUP BY source_time
+        ORDER BY source_time DESC
         LIMIT ?
       ) AS filtrado
       ON m.id = filtrado.id
-      ORDER BY m.timestamp_hmi DESC;
+      ORDER BY m.${timeConfig.sourceColumn} DESC;
     `;
 
     const [rows] = await pool.execute(query, [equipoId, maxRows]);
@@ -1609,7 +1695,7 @@ app.get(API_PREFIX + '/api/densidad_lab_changes', async (req, res) => {
       meta: {
         descripcion: 'HistÃƒÂ³rico de DENSIDAD Lab (cambios o lecturas con diferencia >= 1h)',
         total: rows.length,
-        timezone: 'sin conversion',
+        timezone: timeConfig.timezoneLabel,
         orden: 'ASC'
       },
       data: rows,
