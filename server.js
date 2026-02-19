@@ -482,13 +482,13 @@ app.get(API_PREFIX + '/api/produccion', async (req, res) => {
 
     const query = `
       SELECT
-        UNIX_TIMESTAMP(CONVERT_TZ(timestamp_hmi, '+00:00', '-01:00')) * 1000 AS time,
+        UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
         total_liq,
         total_gas
       FROM mediciones
       WHERE timestamp_hmi BETWEEN
-        CONVERT_TZ(?, '-01:00', '+00:00')
-        AND CONVERT_TZ(?, '-01:00', '+00:00')
+        ?
+        AND ?
         AND equipo_id = ?
       ORDER BY timestamp_hmi ASC
     `;
@@ -846,7 +846,7 @@ app.get(API_PREFIX + '/api/qm', async (req, res) => {
     // Query modificada: Se eliminÃƒÂ³ LIMIT y el parÃƒÂ¡metro ? correspondiente
     const query = `
       SELECT 
-        UNIX_TIMESTAMP(CONVERT_TZ(timestamp_hmi, '+00:00', '-01:00')) * 1000 AS time,
+        UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
         qm_liq,
         qm_gas
       FROM mediciones
@@ -889,8 +889,7 @@ app.get(API_PREFIX + '/api/qm', async (req, res) => {
       meta: {
         smooth,
         alpha: smooth ? alpha : null,
-        total_records: series.length,
-        timezone: '-01:00'
+        total_records: series.length
       },
       series
     });
@@ -921,7 +920,7 @@ app.get(API_PREFIX + '/api/rho', async (req, res) => {
     const diffHours = Math.abs(toTime - fromTime) / 36e5;
 
     const columns = `
-      UNIX_TIMESTAMP(CONVERT_TZ(timestamp_hmi, '+00:00', '-01:00')) * 1000 AS time,
+      UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
       DATE_FORMAT(timestamp_hmi, '%Y-%m-%dT%H:%i:%sZ') AS fecha_creacion_iso,
       densidad_liq AS rho_liq,
       densidad_gas AS rho_gas
@@ -1012,7 +1011,7 @@ app.get(API_PREFIX + '/api/vp', async (req, res) => {
     const diffHours = Math.abs(toTime - fromTime) / 36e5;
 
     const columns = `
-      UNIX_TIMESTAMP(CONVERT_TZ(timestamp_hmi, '+00:00', '-01:00')) * 1000 AS time,
+      UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
       DATE_FORMAT(timestamp_hmi, '%Y-%m-%dT%H:%i:%sZ') AS fecha_creacion_iso,
       temp_liq AS temp_liq,
       temp_gas AS temp_gas,
@@ -1070,7 +1069,7 @@ app.get(API_PREFIX + '/api/qmr', async (req, res) => {
 
     // Columnas a consultar
     const columns = `
-      UNIX_TIMESTAMP(CONVERT_TZ(timestamp_hmi, '+00:00', '-01:00')) * 1000 AS time,
+      UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
       DATE_FORMAT(timestamp_hmi, '%Y-%m-%dT%H:%i:%sZ') AS fecha_creacion_iso,
       qm_liq,
       qm_gas
@@ -1117,7 +1116,7 @@ app.get(API_PREFIX + '/api/pressures', async (req, res) => {
 
     const query = `
       SELECT 
-        UNIX_TIMESTAMP(CONVERT_TZ(timestamp_hmi, '+00:00', '-01:00')) * 1000 AS time,
+        UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
         presion_cabezal,
         presion_casing,
         presion_linea,
@@ -1244,7 +1243,7 @@ app.get(API_PREFIX + '/api/clockmeter_qm', async (req, res) => {
 
     const query = `
       SELECT 
-        UNIX_TIMESTAMP(CONVERT_TZ(timestamp_hmi, '+00:00', '-01:00')) * 1000 AS time,
+        UNIX_TIMESTAMP(timestamp_hmi) * 1000 AS time,
         qm_liq,
         qm_gas
       FROM mediciones
@@ -1518,7 +1517,7 @@ app.get(API_PREFIX + '/api/bsw_lab_changes', async (req, res) => {
     const query = `
       SELECT 
         UNIX_TIMESTAMP(m.timestamp_hmi) * 1000 AS time,
-        DATE_FORMAT(CONVERT_TZ(m.timestamp_hmi, '+00:00', '-04:00'), '%Y-%m-%d %H:%i:%s') AS fecha_local,
+        DATE_FORMAT(m.timestamp_hmi, '%Y-%m-%d %H:%i:%s') AS fecha_local,
         m.bsw_lab
       FROM mediciones m
       JOIN (
@@ -1552,7 +1551,7 @@ app.get(API_PREFIX + '/api/bsw_lab_changes', async (req, res) => {
       meta: {
         descripcion: 'HistÃƒÂ³rico de BSW Lab (cambios o lecturas con diferencia >= 1h)',
         total: rows.length,
-        timezone: 'America/Caracas (-04:00)',
+        timezone: 'sin conversion',
         orden: 'ASC'
       },
       data: rows,
@@ -1576,7 +1575,7 @@ app.get(API_PREFIX + '/api/densidad_lab_changes', async (req, res) => {
     const query = `
       SELECT 
         UNIX_TIMESTAMP(m.timestamp_hmi) * 1000 AS time,
-        DATE_FORMAT(CONVERT_TZ(m.timestamp_hmi, '+00:00', '-04:00'), '%Y-%m-%d %H:%i:%s') AS fecha_local,
+        DATE_FORMAT(m.timestamp_hmi, '%Y-%m-%d %H:%i:%s') AS fecha_local,
         m.densidad_lab
       FROM mediciones m
       JOIN (
@@ -1610,7 +1609,7 @@ app.get(API_PREFIX + '/api/densidad_lab_changes', async (req, res) => {
       meta: {
         descripcion: 'HistÃƒÂ³rico de DENSIDAD Lab (cambios o lecturas con diferencia >= 1h)',
         total: rows.length,
-        timezone: 'America/Caracas (-04:00)',
+        timezone: 'sin conversion',
         orden: 'ASC'
       },
       data: rows,
