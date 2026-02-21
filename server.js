@@ -18,6 +18,8 @@ const API_PREFIX = '/fluxcy';
 const VZLA_TZ = 'America/Caracas';
 const VZLA_LOCALE = 'es-VE';
 const SOCKET_PATH = process.env.SOCKET_IO_PATH || (API_PREFIX + '/socket.io');
+const parsedQueryTimeOffsetHours = parseInt(process.env.QUERY_TIME_OFFSET_HOURS || '3', 10);
+const QUERY_TIME_OFFSET_HOURS = Number.isFinite(parsedQueryTimeOffsetHours) ? parsedQueryTimeOffsetHours : 3;
 
 function parsePositiveInt(rawValue, fallbackValue) {
   const parsed = parseInt(rawValue, 10);
@@ -43,12 +45,27 @@ function readRequiredEquipoId(req, res) {
 function buildLocalTimeExpr(sourceColumn, targetTimezone, tableAlias) {
   const prefix = tableAlias ? (tableAlias + '.') : '';
   const sourceRef = prefix + sourceColumn;
+  let convertedExpr;
 
   if (targetTimezone === 'America/Caracas') {
-    return `COALESCE(CONVERT_TZ(${sourceRef}, '+00:00', 'America/Caracas'), CONVERT_TZ(${sourceRef}, '+00:00', '-04:00'))`;
+    convertedExpr = `COALESCE(CONVERT_TZ(${sourceRef}, '+00:00', 'America/Caracas'), CONVERT_TZ(${sourceRef}, '+00:00', '-04:00'))`;
+  } else {
+    convertedExpr = `CONVERT_TZ(${sourceRef}, '+00:00', '${targetTimezone}')`;
   }
 
-  return `CONVERT_TZ(${sourceRef}, '+00:00', '${targetTimezone}')`;
+  if (!Number.isFinite(QUERY_TIME_OFFSET_HOURS) || QUERY_TIME_OFFSET_HOURS === 0) {
+    return convertedExpr;
+  }
+
+  return `DATE_ADD(${convertedExpr}, INTERVAL ${QUERY_TIME_OFFSET_HOURS} HOUR)`;
+}
+
+function buildTimezoneLabel(baseLabel) {
+  if (!Number.isFinite(QUERY_TIME_OFFSET_HOURS) || QUERY_TIME_OFFSET_HOURS === 0) {
+    return baseLabel;
+  }
+  const sign = QUERY_TIME_OFFSET_HOURS > 0 ? '+' : '';
+  return baseLabel + ' (ajuste ' + sign + QUERY_TIME_OFFSET_HOURS + 'h)';
 }
 
 function getEquipoTimeConfig(equipoId) {
@@ -57,7 +74,7 @@ function getEquipoTimeConfig(equipoId) {
       sourceColumn: 'timestamp_hmi',
       targetTimezone: '-01:00',
       localExpr: buildLocalTimeExpr('timestamp_hmi', '-01:00'),
-      timezoneLabel: '+00:00 -> -01:00'
+      timezoneLabel: buildTimezoneLabel('+00:00 -> -01:00')
     };
   }
 
@@ -65,7 +82,7 @@ function getEquipoTimeConfig(equipoId) {
     sourceColumn: 'fecha_creacion',
     targetTimezone: 'America/Caracas',
     localExpr: buildLocalTimeExpr('fecha_creacion', 'America/Caracas'),
-    timezoneLabel: 'UTC -> America/Caracas'
+    timezoneLabel: buildTimezoneLabel('UTC -> America/Caracas')
   };
 }
 
@@ -982,7 +999,7 @@ app.get(API_PREFIX + '/api/rho', async (req, res) => {
 
     const columns = `
       UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
-      DATE_FORMAT(${timeConfig.sourceColumn}, '%Y-%m-%dT%H:%i:%sZ') AS fecha_creacion_iso,
+      DATE_FORMAT(${timeConfig.localExpr}, '%Y-%m-%dT%H:%i:%sZ') AS fecha_creacion_iso,
       densidad_liq AS rho_liq,
       densidad_gas AS rho_gas
     `;
@@ -1077,7 +1094,7 @@ app.get(API_PREFIX + '/api/vp', async (req, res) => {
 
     const columns = `
       UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
-      DATE_FORMAT(${timeConfig.sourceColumn}, '%Y-%m-%dT%H:%i:%sZ') AS fecha_creacion_iso,
+      DATE_FORMAT(${timeConfig.localExpr}, '%Y-%m-%dT%H:%i:%sZ') AS fecha_creacion_iso,
       temp_liq AS temp_liq,
       temp_gas AS temp_gas,
       pres_f_gas AS psi_gas,
@@ -1137,7 +1154,7 @@ app.get(API_PREFIX + '/api/qmr', async (req, res) => {
     // Columnas a consultar
     const columns = `
       UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
-      DATE_FORMAT(${timeConfig.sourceColumn}, '%Y-%m-%dT%H:%i:%sZ') AS fecha_creacion_iso,
+      DATE_FORMAT(${timeConfig.localExpr}, '%Y-%m-%dT%H:%i:%sZ') AS fecha_creacion_iso,
       qm_liq,
       qm_gas
     `;
