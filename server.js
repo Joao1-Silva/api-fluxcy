@@ -26,6 +26,39 @@ function parsePositiveInt(rawValue, fallbackValue) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallbackValue;
 }
 
+function parseSqlDateTime(rawValue) {
+  const value = String(rawValue || '').trim();
+  const match = value.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/);
+  if (!match) return null;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6] || '0');
+
+  const date = new Date(year, month - 1, day, hour, minute, second);
+  const isValidDate =
+    date.getFullYear() === year &&
+    date.getMonth() === month - 1 &&
+    date.getDate() === day &&
+    date.getHours() === hour &&
+    date.getMinutes() === minute &&
+    date.getSeconds() === second;
+
+  if (!isValidDate) return null;
+
+  const pad2 = (n) => String(n).padStart(2, '0');
+  return {
+    date,
+    sql: [
+      String(year).padStart(4, '0') + '-' + pad2(month) + '-' + pad2(day),
+      pad2(hour) + ':' + pad2(minute) + ':' + pad2(second)
+    ].join(' ')
+  };
+}
+
 function readRequiredEquipoId(req, res) {
   const rawValue = req.query.equipo_id;
   if (rawValue === undefined || rawValue === null || String(rawValue).trim() === '') {
@@ -612,62 +645,76 @@ app.get(API_PREFIX + '/api/produccion', async (req, res) => {
 });
 
 
-app.get(API_PREFIX + '/api/datos/corrida-pozo', async (req, res) => {
+async function handleCorridaPozoCsv(req, res) {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
     const timeConfig = getEquipoTimeConfig(equipoId);
+    const localExprMain = buildLocalTimeExpr(timeConfig.sourceColumn, timeConfig.targetTimezone, 'm1');
+    const localExprCompare = buildLocalTimeExpr(timeConfig.sourceColumn, timeConfig.targetTimezone, 'm2');
 
     const { fechaInicio, fechaFin } = req.query;
     if (!fechaInicio || !fechaFin) return res.status(400).json({ error: 'Faltan fechas' });
-    const fromTime = new Date(fechaInicio);
-    const toTime = new Date(fechaFin);
+    const parsedInicio = parseSqlDateTime(fechaInicio);
+    const parsedFin = parseSqlDateTime(fechaFin);
 
-    if (Number.isNaN(fromTime.getTime()) || Number.isNaN(toTime.getTime())) {
+    if (!parsedInicio || !parsedFin) {
       return res.status(400).json({ error: 'Formato de fecha invalido. Usa YYYY-MM-DD HH:mm:ss' });
     }
 
-    if (fromTime > toTime) {
+    if (parsedInicio.date > parsedFin.date) {
       return res.status(400).json({ error: 'fechaInicio no puede ser mayor a fechaFin' });
     }
 
     const query = `
-      WITH muestras_20min AS (
-        SELECT
-          FLOOR(UNIX_TIMESTAMP(${timeConfig.localExpr}) / 1200) AS bucket_20min,
-          ${timeConfig.localExpr} AS fecha_local,
-          inv_liq,
-          inv_gas,
-          bsw_lab,
-          temp_liq,
-          presion_cabezal,
-          presion_casing,
-          pres_f_liq,
-          diluente,
-          ROW_NUMBER() OVER (
-            PARTITION BY FLOOR(UNIX_TIMESTAMP(${timeConfig.localExpr}) / 1200)
-            ORDER BY ${timeConfig.sourceColumn} DESC
-          ) AS rn
-        FROM mediciones
-        WHERE ${timeConfig.localExpr} BETWEEN ? AND ?
-          AND equipo_id = ?
-      )
       SELECT
-        DATE_FORMAT(FROM_UNIXTIME(bucket_20min * 1200), '%Y-%m-%d %H:%i:%s') AS fecha_hora,
-        COALESCE(inv_liq, 0) AS inv_liq,
-        COALESCE(inv_gas, 0) AS inv_gas,
-        COALESCE(bsw_lab, 0) AS bsw_lab,
-        COALESCE(temp_liq, 0) AS temp_liq,
-        COALESCE(presion_cabezal, 0) AS presion_cabezal,
-        COALESCE(presion_casing, 0) AS presion_casing,
-        COALESCE(pres_f_liq, 0) AS pres_f_liq,
-        COALESCE(diluente, 0) AS diluente
-      FROM muestras_20min
-      WHERE rn = 1
-      ORDER BY bucket_20min ASC
+        DATE_FORMAT(FROM_UNIXTIME(bucketed.bucket_20min * 1200), '%Y-%m-%d %H:%i:%s') AS fecha_hora,
+        COALESCE(bucketed.inv_liq, 0) AS inv_liq,
+        COALESCE(bucketed.inv_gas, 0) AS inv_gas,
+        COALESCE(bucketed.bsw_lab, 0) AS bsw_lab,
+        COALESCE(bucketed.temp_liq, 0) AS temp_liq,
+        COALESCE(bucketed.presion_cabezal, 0) AS presion_cabezal,
+        COALESCE(bucketed.presion_casing, 0) AS presion_casing,
+        COALESCE(bucketed.pres_f_liq, 0) AS pres_f_liq,
+        COALESCE(bucketed.diluente, 0) AS diluente
+      FROM (
+        SELECT
+          FLOOR(UNIX_TIMESTAMP(${localExprMain}) / 1200) AS bucket_20min,
+          m1.inv_liq,
+          m1.inv_gas,
+          m1.bsw_lab,
+          m1.temp_liq,
+          m1.presion_cabezal,
+          m1.presion_casing,
+          m1.pres_f_liq,
+          m1.diluente
+        FROM mediciones m1
+        LEFT JOIN mediciones m2
+          ON m2.equipo_id = m1.equipo_id
+          AND ${localExprCompare} BETWEEN ? AND ?
+          AND FLOOR(UNIX_TIMESTAMP(${localExprCompare}) / 1200) = FLOOR(UNIX_TIMESTAMP(${localExprMain}) / 1200)
+          AND (
+            m2.${timeConfig.sourceColumn} > m1.${timeConfig.sourceColumn}
+            OR (
+              m2.${timeConfig.sourceColumn} = m1.${timeConfig.sourceColumn}
+              AND m2.id > m1.id
+            )
+          )
+        WHERE m1.equipo_id = ?
+          AND ${localExprMain} BETWEEN ? AND ?
+          AND m2.id IS NULL
+      ) AS bucketed
+      ORDER BY bucketed.bucket_20min ASC
     `;
 
-    const [rows] = await pool.execute(query, [fechaInicio, fechaFin, equipoId]);
+    const [rows] = await pool.execute(query, [
+      parsedInicio.sql,
+      parsedFin.sql,
+      equipoId,
+      parsedInicio.sql,
+      parsedFin.sql
+    ]);
+
     if (!rows.length) return res.status(200).send('No hay datos');
 
     const formatNum = (value) => {
@@ -697,8 +744,14 @@ app.get(API_PREFIX + '/api/datos/corrida-pozo', async (req, res) => {
     res.setHeader('Content-Disposition', 'attachment; filename="corrida_pozo_20min.csv"');
     res.send(csvContent);
 
-  } catch (err) { res.status(500).send(err.message); }
-});
+  } catch (err) {
+    console.error('Error en /api/datos/corrida-pozo:', err);
+    res.status(500).send('Error al generar CSV de corrida-pozo: ' + err.message);
+  }
+}
+
+app.get(API_PREFIX + '/api/datos/corrida-pozo', handleCorridaPozoCsv);
+app.get('/api_aguilera/api/datos/corrida-pozo', handleCorridaPozoCsv);
 
 
 app.get(API_PREFIX + '/api/realtime/bootstrap', async (req, res) => {

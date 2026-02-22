@@ -319,7 +319,7 @@
     <section class="panel header">
       <div class="title">
         <h1>API Endpoint Explorer</h1>
-        <code>base: /api_aguilera</code>
+        <code id="apiBaseLabel">base: -</code>
       </div>
       <div class="actions">
         <span class="badge" id="globalStatus"><span class="dot" id="globalDot"></span><span id="globalStatusText">Listo para consultar</span></span>
@@ -411,7 +411,36 @@
   </div>
 
   <script>
-    const API_PREFIX = '/api_aguilera';
+    const DEFAULT_API_PREFIX = '/fluxcy';
+    const LEGACY_API_PREFIX = '/api_aguilera';
+
+    function detectApiPrefix() {
+      const pathname = window.location.pathname || '';
+      if (pathname === LEGACY_API_PREFIX || pathname.startsWith(LEGACY_API_PREFIX + '/')) {
+        return LEGACY_API_PREFIX;
+      }
+      if (pathname === DEFAULT_API_PREFIX || pathname.startsWith(DEFAULT_API_PREFIX + '/')) {
+        return DEFAULT_API_PREFIX;
+      }
+      return DEFAULT_API_PREFIX;
+    }
+
+    function getApiPrefixCandidates(preferredPrefix) {
+      const prefixes = [];
+      const addPrefix = function (prefix) {
+        if (prefix && !prefixes.includes(prefix)) {
+          prefixes.push(prefix);
+        }
+      };
+
+      addPrefix(preferredPrefix);
+      addPrefix(DEFAULT_API_PREFIX);
+      addPrefix(LEGACY_API_PREFIX);
+      return prefixes;
+    }
+
+    const API_PREFIX = detectApiPrefix();
+    const API_PREFIX_CANDIDATES = getApiPrefixCandidates(API_PREFIX);
     const EQUIPO_LABELS = {
       1: 'Fluxcy 001',
       2: 'Fluxcy 002(WellTech)'
@@ -450,6 +479,7 @@
     const endpointGrid = document.getElementById('endpointGrid');
     const totalEndpoints = document.getElementById('totalEndpoints');
     const lastRun = document.getElementById('lastRun');
+    const apiBaseLabel = document.getElementById('apiBaseLabel');
     const globalDot = document.getElementById('globalDot');
     const globalStatusText = document.getElementById('globalStatusText');
 
@@ -513,12 +543,23 @@
       const fallbackIds = [1, 2];
 
       try {
-        const response = await fetch(API_PREFIX + '/api/equipos', { method: 'GET' });
-        if (!response.ok) {
-          throw new Error('HTTP ' + response.status);
+        let payload = null;
+
+        for (const prefix of API_PREFIX_CANDIDATES) {
+          const response = await fetch(prefix + '/api/equipos', { method: 'GET' });
+          if (!response.ok) {
+            if (response.status === 404) continue;
+            throw new Error('HTTP ' + response.status);
+          }
+
+          payload = await response.json();
+          break;
         }
 
-        const payload = await response.json();
+        if (!payload) {
+          throw new Error('HTTP 404');
+        }
+
         const equipoIds = normalizeEquipoIds(payload);
         setEquipoOptions(equipoIds.length ? equipoIds : fallbackIds);
         corridaDownloadStatus.textContent = 'Listo para descargar.';
@@ -573,8 +614,9 @@
       return stamp.replace(/[: ]/g, '-');
     }
 
-    function buildCorridaPozoUrl() {
-      const url = new URL(API_PREFIX + '/api/datos/corrida-pozo', window.location.origin);
+    function buildCorridaPozoUrl(prefix) {
+      const resolvedPrefix = typeof prefix === 'string' ? prefix : API_PREFIX;
+      const url = new URL(resolvedPrefix + '/api/datos/corrida-pozo', window.location.origin);
       const fechaInicio = toSqlDateTime(corridaFromTimeInput.value);
       const fechaFin = toSqlDateTime(corridaToTimeInput.value);
       const equipoId = (equipoIdSelect.value || '').trim();
@@ -612,21 +654,39 @@
         return;
       }
 
-      const url = buildCorridaPozoUrl();
       downloadCorridaCsvBtn.disabled = true;
       corridaDownloadStatus.textContent = 'Descargando corrida-pozo...';
 
       try {
-        const response = await fetch(url.toString(), { method: 'GET' });
-        const payload = await response.blob();
+        const candidateUrls = API_PREFIX_CANDIDATES.map(function (prefix) {
+          return buildCorridaPozoUrl(prefix);
+        });
 
-        if (!response.ok) {
-          const errorText = await payload.text();
-          corridaDownloadStatus.textContent = 'Error al descargar: ' + errorText;
+        let csvPayload = null;
+        let errorText = '';
+
+        for (const candidateUrl of candidateUrls) {
+          const response = await fetch(candidateUrl.toString(), { method: 'GET' });
+          const payload = await response.blob();
+
+          if (response.ok) {
+            csvPayload = payload;
+            break;
+          }
+
+          errorText = await payload.text();
+          if (response.status !== 404) {
+            break;
+          }
+        }
+
+        if (!csvPayload) {
+          const finalError = errorText || 'No se encontro la ruta de descarga CSV.';
+          corridaDownloadStatus.textContent = 'Error al descargar: ' + finalError;
           return;
         }
 
-        const downloadUrl = URL.createObjectURL(payload);
+        const downloadUrl = URL.createObjectURL(csvPayload);
         const link = document.createElement('a');
         link.href = downloadUrl;
         link.download = 'corrida_pozo_20min_equipo_' + equipoId + '_' + sanitizeFileStamp(corridaFromTimeInput.value) + '_a_' + sanitizeFileStamp(corridaToTimeInput.value) + '.csv';
@@ -871,6 +931,9 @@
     function init() {
       initRangeDefaults();
       syncCorridaRangeWithGlobal();
+      if (apiBaseLabel) {
+        apiBaseLabel.textContent = 'base: ' + API_PREFIX;
+      }
 
       ENDPOINTS.forEach(makeCard);
       totalEndpoints.textContent = String(ENDPOINTS.length);
