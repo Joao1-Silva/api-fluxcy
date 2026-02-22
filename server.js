@@ -24,35 +24,69 @@ function parsePositiveInt(rawValue, fallbackValue) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallbackValue;
 }
 
+function parseDateInput(rawValue) {
+  if (rawValue === undefined || rawValue === null) return null;
+  if (rawValue instanceof Date) {
+    return Number.isNaN(rawValue.getTime()) ? null : rawValue;
+  }
+
+  const value = String(rawValue).trim();
+  if (!value) return null;
+
+  if (/^\d{10,13}$/.test(value)) {
+    const numeric = Number(value);
+    if (Number.isFinite(numeric)) {
+      const ms = value.length === 10 ? numeric * 1000 : numeric;
+      const fromNumeric = new Date(ms);
+      if (!Number.isNaN(fromNumeric.getTime())) return fromNumeric;
+    }
+  }
+
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return parsed;
+}
+
 function parseSqlDateTime(rawValue) {
   const value = String(rawValue || '').trim();
-  const match = value.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/);
-  if (!match) return null;
-
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const hour = Number(match[4]);
-  const minute = Number(match[5]);
-  const second = Number(match[6] || '0');
-
-  const date = new Date(year, month - 1, day, hour, minute, second);
-  const isValidDate =
-    date.getFullYear() === year &&
-    date.getMonth() === month - 1 &&
-    date.getDate() === day &&
-    date.getHours() === hour &&
-    date.getMinutes() === minute &&
-    date.getSeconds() === second;
-
-  if (!isValidDate) return null;
-
   const pad2 = (n) => String(n).padStart(2, '0');
+  const plainMatch = value.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?$/);
+  if (plainMatch) {
+    const year = Number(plainMatch[1]);
+    const month = Number(plainMatch[2]);
+    const day = Number(plainMatch[3]);
+    const hour = Number(plainMatch[4]);
+    const minute = Number(plainMatch[5]);
+    const second = Number(plainMatch[6] || '0');
+
+    const localDate = new Date(year, month - 1, day, hour, minute, second);
+    const isValidLocalDate =
+      localDate.getFullYear() === year &&
+      localDate.getMonth() === month - 1 &&
+      localDate.getDate() === day &&
+      localDate.getHours() === hour &&
+      localDate.getMinutes() === minute &&
+      localDate.getSeconds() === second;
+
+    if (!isValidLocalDate) return null;
+
+    return {
+      date: localDate,
+      sql: [
+        String(year).padStart(4, '0') + '-' + pad2(month) + '-' + pad2(day),
+        pad2(hour) + ':' + pad2(minute) + ':' + pad2(second)
+      ].join(' ')
+    };
+  }
+
+  const parsed = parseDateInput(value);
+  if (!parsed) return null;
+
   return {
-    date,
+    date: parsed,
     sql: [
-      String(year).padStart(4, '0') + '-' + pad2(month) + '-' + pad2(day),
-      pad2(hour) + ':' + pad2(minute) + ':' + pad2(second)
+      String(parsed.getUTCFullYear()).padStart(4, '0') + '-' + pad2(parsed.getUTCMonth() + 1) + '-' + pad2(parsed.getUTCDate()),
+      pad2(parsed.getUTCHours()) + ':' + pad2(parsed.getUTCMinutes()) + ':' + pad2(parsed.getUTCSeconds())
     ].join(' ')
   };
 }
@@ -172,6 +206,49 @@ const pool = mysql.createPool({
   queueLimit: 0,
   ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false
 });
+
+let hasFechaCreacionColumnCache = null;
+
+async function hasFechaCreacionColumn() {
+  if (hasFechaCreacionColumnCache !== null) {
+    return hasFechaCreacionColumnCache;
+  }
+
+  try {
+    const query = `
+      SELECT 1
+      FROM information_schema.COLUMNS
+      WHERE TABLE_SCHEMA = DATABASE()
+        AND TABLE_NAME = 'mediciones'
+        AND COLUMN_NAME = 'fecha_creacion'
+      LIMIT 1
+    `;
+    const [rows] = await pool.query(query);
+    hasFechaCreacionColumnCache = Array.isArray(rows) && rows.length > 0;
+  } catch (error) {
+    hasFechaCreacionColumnCache = false;
+  }
+
+  return hasFechaCreacionColumnCache;
+}
+
+async function getSafeEquipoTimeConfig(equipoId) {
+  if (equipoId === 1) {
+    return getEquipoTimeConfig(equipoId);
+  }
+
+  const hasFechaCreacion = await hasFechaCreacionColumn();
+  if (hasFechaCreacion) {
+    return getEquipoTimeConfig(equipoId);
+  }
+
+  return {
+    sourceColumn: 'timestamp_hmi',
+    targetTimezone: 'America/Caracas',
+    localExpr: buildLocalTimeExpr('timestamp_hmi', 'America/Caracas'),
+    timezoneLabel: buildTimezoneLabel('UTC -> America/Caracas (fallback timestamp_hmi)')
+  };
+}
 
 // Utilidad para default numÃƒÂ©rico sin usar ?? (compatibilidad amplia)
 function defNum(v) {
@@ -373,14 +450,28 @@ app.post(API_PREFIX + '/api/datos', async (req, res) => {
 });
 
 
-app.get(API_PREFIX + '/api/databasefluxcy', async (req, res) => {
+async function handleDatabaseFluxcy(req, res) {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
-    const timeConfig = getEquipoTimeConfig(equipoId);
+    const timeConfig = await getSafeEquipoTimeConfig(equipoId);
 
-    const from = req.query.from || new Date(Date.now() - 24 * 3600000).toISOString();
-    const to = req.query.to || new Date().toISOString();
+    const fromRaw = req.query.from || new Date(Date.now() - 24 * 3600000).toISOString();
+    const toRaw = req.query.to || new Date().toISOString();
+    const from = parseDateInput(fromRaw);
+    const to = parseDateInput(toRaw);
+
+    if (!from || !to) {
+      return res.status(400).json({
+        error: 'Formato de fecha invalido en from/to. Usa ISO8601 o epoch ms.'
+      });
+    }
+
+    if (from > to) {
+      return res.status(400).json({
+        error: 'El parametro from no puede ser mayor que to.'
+      });
+    }
 
 const query = `
   SELECT 
@@ -429,20 +520,23 @@ const query = `
   -- Agrupamos por bloques de 5 minutos
   GROUP BY FLOOR(UNIX_TIMESTAMP(${timeConfig.localExpr}) / 300), pozo
   
-  ORDER BY ${timeConfig.sourceColumn} DESC 
+  ORDER BY time DESC 
   LIMIT 2000
 `;
 
 
-    const [rows] = await pool.query(query, [from, to, equipoId]);
+    const [rows] = await pool.execute(query, [from, to, equipoId]);
 
     res.status(200).json(rows);
 
   } catch (error) {
     console.error('Ã¢ÂÅ’ Error en databasefluxcy:', error);
-    res.status(500).json({ error: 'Error al obtener datos' });
+    res.status(500).json({ error: 'Error al obtener datos', details: error.message });
   }
-});
+}
+
+app.get(API_PREFIX + '/api/databasefluxcy', handleDatabaseFluxcy);
+app.get('/api_aguilera/api/databasefluxcy', handleDatabaseFluxcy);
 
 app.get(API_PREFIX + '/api/equipos', async (req, res) => {
   try {
@@ -647,9 +741,9 @@ async function handleCorridaPozoCsv(req, res) {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
-    const timeConfig = getEquipoTimeConfig(equipoId);
-    const localExprMain = buildLocalTimeExpr(timeConfig.sourceColumn, timeConfig.targetTimezone, 'm1');
-    const localExprCompare = buildLocalTimeExpr(timeConfig.sourceColumn, timeConfig.targetTimezone, 'm2');
+    const timeConfig = await getSafeEquipoTimeConfig(equipoId);
+    const localExprSub = buildLocalTimeExpr(timeConfig.sourceColumn, timeConfig.targetTimezone, 'm0');
+    const localExprMain = buildLocalTimeExpr(timeConfig.sourceColumn, timeConfig.targetTimezone, 'm');
 
     const { fechaInicio, fechaFin } = req.query;
     if (!fechaInicio || !fechaFin) return res.status(400).json({ error: 'Faltan fechas' });
@@ -657,7 +751,7 @@ async function handleCorridaPozoCsv(req, res) {
     const parsedFin = parseSqlDateTime(fechaFin);
 
     if (!parsedInicio || !parsedFin) {
-      return res.status(400).json({ error: 'Formato de fecha invalido. Usa YYYY-MM-DD HH:mm:ss' });
+      return res.status(400).json({ error: 'Formato de fecha invalido. Usa YYYY-MM-DD HH:mm:ss o ISO8601.' });
     }
 
     if (parsedInicio.date > parsedFin.date) {
@@ -667,41 +761,28 @@ async function handleCorridaPozoCsv(req, res) {
     const query = `
       SELECT
         DATE_FORMAT(FROM_UNIXTIME(bucketed.bucket_20min * 1200), '%Y-%m-%d %H:%i:%s') AS fecha_hora,
-        COALESCE(bucketed.inv_liq, 0) AS inv_liq,
-        COALESCE(bucketed.inv_gas, 0) AS inv_gas,
-        COALESCE(bucketed.bsw_lab, 0) AS bsw_lab,
-        COALESCE(bucketed.temp_liq, 0) AS temp_liq,
-        COALESCE(bucketed.presion_cabezal, 0) AS presion_cabezal,
-        COALESCE(bucketed.presion_casing, 0) AS presion_casing,
-        COALESCE(bucketed.pres_f_liq, 0) AS pres_f_liq,
-        COALESCE(bucketed.diluente, 0) AS diluente
+        COALESCE(MAX(m.inv_liq), 0) AS inv_liq,
+        COALESCE(MAX(m.inv_gas), 0) AS inv_gas,
+        COALESCE(MAX(m.bsw_lab), 0) AS bsw_lab,
+        COALESCE(MAX(m.temp_liq), 0) AS temp_liq,
+        COALESCE(MAX(m.presion_cabezal), 0) AS presion_cabezal,
+        COALESCE(MAX(m.presion_casing), 0) AS presion_casing,
+        COALESCE(MAX(m.pres_f_liq), 0) AS pres_f_liq,
+        COALESCE(MAX(m.diluente), 0) AS diluente
       FROM (
         SELECT
-          FLOOR(UNIX_TIMESTAMP(${localExprMain}) / 1200) AS bucket_20min,
-          m1.inv_liq,
-          m1.inv_gas,
-          m1.bsw_lab,
-          m1.temp_liq,
-          m1.presion_cabezal,
-          m1.presion_casing,
-          m1.pres_f_liq,
-          m1.diluente
-        FROM mediciones m1
-        LEFT JOIN mediciones m2
-          ON m2.equipo_id = m1.equipo_id
-          AND ${localExprCompare} BETWEEN ? AND ?
-          AND FLOOR(UNIX_TIMESTAMP(${localExprCompare}) / 1200) = FLOOR(UNIX_TIMESTAMP(${localExprMain}) / 1200)
-          AND (
-            m2.${timeConfig.sourceColumn} > m1.${timeConfig.sourceColumn}
-            OR (
-              m2.${timeConfig.sourceColumn} = m1.${timeConfig.sourceColumn}
-              AND m2.id > m1.id
-            )
-          )
-        WHERE m1.equipo_id = ?
-          AND ${localExprMain} BETWEEN ? AND ?
-          AND m2.id IS NULL
+          FLOOR(UNIX_TIMESTAMP(${localExprSub}) / 1200) AS bucket_20min,
+          MAX(m0.${timeConfig.sourceColumn}) AS max_source_time
+        FROM mediciones m0
+        WHERE ${localExprSub} BETWEEN ? AND ?
+          AND m0.equipo_id = ?
+        GROUP BY FLOOR(UNIX_TIMESTAMP(${localExprSub}) / 1200)
       ) AS bucketed
+      JOIN mediciones m
+        ON m.equipo_id = ?
+        AND m.${timeConfig.sourceColumn} = bucketed.max_source_time
+        AND FLOOR(UNIX_TIMESTAMP(${localExprMain}) / 1200) = bucketed.bucket_20min
+      GROUP BY bucketed.bucket_20min
       ORDER BY bucketed.bucket_20min ASC
     `;
 
@@ -709,8 +790,7 @@ async function handleCorridaPozoCsv(req, res) {
       parsedInicio.sql,
       parsedFin.sql,
       equipoId,
-      parsedInicio.sql,
-      parsedFin.sql
+      equipoId
     ]);
 
     if (!rows.length) return res.status(200).send('No hay datos');
