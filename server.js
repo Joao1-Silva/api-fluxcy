@@ -6,8 +6,6 @@ const cors = require('cors');
 const mysql = require('mysql2/promise');
 const http = require('http');
 const { Server } = require('socket.io');
-// Import correcto del paquete: exporta una funciÃƒÂ³n
-const stringify = require('csv-stringify');
 const path = require('path');
 
 const app = express();
