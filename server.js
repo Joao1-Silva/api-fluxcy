@@ -18,7 +18,7 @@ const API_PREFIX = '/fluxcy';
 const VZLA_TZ = 'America/Caracas';
 const VZLA_LOCALE = 'es-VE';
 const SOCKET_PATH = process.env.SOCKET_IO_PATH || (API_PREFIX + '/socket.io');
-const parsedQueryTimeOffsetHours = parseInt(process.env.QUERY_TIME_OFFSET_HOURS || '3', 10);
+const parsedQueryTimeOffsetHours = parseInt(process.env.QUERY_TIME_OFFSET_HOURS || '4', 10);
 const QUERY_TIME_OFFSET_HOURS = Number.isFinite(parsedQueryTimeOffsetHours) ? parsedQueryTimeOffsetHours : 3;
 
 function parsePositiveInt(rawValue, fallbackValue) {
