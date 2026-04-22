@@ -6,6 +6,14 @@ USE hmi_data;
 ALTER TABLE mediciones
   ADD COLUMN IF NOT EXISTS equipo_id INT NOT NULL DEFAULT 0 COMMENT 'Identificador del equipo emisor';
 
+ALTER TABLE mediciones
+  ADD COLUMN IF NOT EXISTS qm_liq_2 DECIMAL(14,4) NULL DEFAULT NULL AFTER qm_liq,
+  ADD COLUMN IF NOT EXISTS total_liq_2 DECIMAL(14,4) NULL DEFAULT NULL AFTER total_liq,
+  ADD COLUMN IF NOT EXISTS densidad_liq_2 DECIMAL(14,4) NULL DEFAULT NULL AFTER densidad_liq,
+  ADD COLUMN IF NOT EXISTS temp_liq_2 DECIMAL(14,4) NULL DEFAULT NULL AFTER temp_liq,
+  ADD COLUMN IF NOT EXISTS driv_gain_liq_2 DECIMAL(14,4) NULL DEFAULT NULL AFTER driv_gain_liq,
+  ADD COLUMN IF NOT EXISTS inv_liq_2 DECIMAL(14,4) NULL DEFAULT NULL AFTER inv_liq;
+
 -- Create index only if it does not exist
 SET @idx_exists = (
   SELECT COUNT(*)

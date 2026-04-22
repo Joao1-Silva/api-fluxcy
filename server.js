@@ -160,6 +160,48 @@ function toIso(value) {
   return parsed.toISOString();
 }
 
+const secondaryLiquidColumnNames = [
+  'qm_liq_2',
+  'total_liq_2',
+  'densidad_liq_2',
+  'temp_liq_2',
+  'driv_gain_liq_2',
+  'inv_liq_2'
+];
+
+function buildOptionalColumnExpr(hasColumn, expr, alias) {
+  return hasColumn ? (expr + ' AS ' + alias) : ('NULL AS ' + alias);
+}
+
+function buildCombinedValueExpr(primaryExpr, secondaryExpr) {
+  return [
+    'CASE',
+    '  WHEN ' + primaryExpr + ' IS NULL AND ' + secondaryExpr + ' IS NULL THEN NULL',
+    '  ELSE COALESCE(' + primaryExpr + ', 0) + COALESCE(' + secondaryExpr + ', 0)',
+    'END'
+  ].join(' ');
+}
+
+function toFiniteNumberOrNull(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function sumNullableNumbers() {
+  let total = 0;
+  let hasValue = false;
+
+  for (let i = 0; i < arguments.length; i += 1) {
+    const parsed = toFiniteNumberOrNull(arguments[i]);
+    if (parsed === null) continue;
+    total += parsed;
+    hasValue = true;
+  }
+
+  return hasValue ? total : null;
+}
+
 const socketTransports = [];
 if (process.env.SOCKET_ALLOW_WEBSOCKET !== '0') socketTransports.push('websocket');
 if (process.env.SOCKET_ALLOW_POLLING !== '0') socketTransports.push('polling');
@@ -208,6 +250,7 @@ const pool = mysql.createPool({
 });
 
 let hasFechaCreacionColumnCache = null;
+let hasSecondaryLiquidColumnsCache = null;
 
 async function hasFechaCreacionColumn() {
   if (hasFechaCreacionColumnCache !== null) {
@@ -230,6 +273,29 @@ async function hasFechaCreacionColumn() {
   }
 
   return hasFechaCreacionColumnCache;
+}
+
+async function hasSecondaryLiquidColumns() {
+  if (hasSecondaryLiquidColumnsCache !== null) {
+    return hasSecondaryLiquidColumnsCache;
+  }
+
+  try {
+    const query = `
+      SELECT COUNT(*) AS total
+      FROM information_schema.COLUMNS
+      WHERE TABLE_SCHEMA = DATABASE()
+        AND TABLE_NAME = 'mediciones'
+        AND COLUMN_NAME IN (${secondaryLiquidColumnNames.map((name) => "'" + name + "'").join(', ')})
+    `;
+    const [rows] = await pool.query(query);
+    const total = rows && rows[0] ? Number(rows[0].total) : 0;
+    hasSecondaryLiquidColumnsCache = total === secondaryLiquidColumnNames.length;
+  } catch (error) {
+    hasSecondaryLiquidColumnsCache = false;
+  }
+
+  return hasSecondaryLiquidColumnsCache;
 }
 
 async function getSafeEquipoTimeConfig(equipoId) {
@@ -265,6 +331,10 @@ function sanitizeRoomToken(value) {
 function mapMeasurementForRealtime(record) {
   if (!record) return null;
 
+  const qmLiqTotal = sumNullableNumbers(record.qm_liq, record.qm_liq_2);
+  const totalLiqTotal = sumNullableNumbers(record.total_liq, record.total_liq_2);
+  const invLiqTotal = sumNullableNumbers(record.inv_liq, record.inv_liq_2);
+
   return {
     timestamp_hmi: toIso(record.timestamp_hmi),
     fecha_creacion: toIso(record.fecha_creacion),
@@ -273,21 +343,32 @@ function mapMeasurementForRealtime(record) {
     equipo_id: (record.equipo_id === null || record.equipo_id === undefined) ? 0 : record.equipo_id,
     pozo: record.pozo || null,
     qm_liq: record.qm_liq,
+    qm_liq_2: (record.qm_liq_2 === undefined) ? null : record.qm_liq_2,
+    qm_liq_total: qmLiqTotal,
     qm_gas: record.qm_gas,
     total_liq: record.total_liq,
+    total_liq_2: (record.total_liq_2 === undefined) ? null : record.total_liq_2,
+    total_liq_total: totalLiqTotal,
     total_gas: record.total_gas,
     densidad_liq: record.densidad_liq,
+    densidad_liq_2: (record.densidad_liq_2 === undefined) ? null : record.densidad_liq_2,
     densidad_gas: record.densidad_gas,
     temp_liq: record.temp_liq,
+    temp_liq_2: (record.temp_liq_2 === undefined) ? null : record.temp_liq_2,
     temp_gas: record.temp_gas,
     pres_f_liq: record.pres_f_liq,
     pres_f_gas: record.pres_f_gas,
     bsw_lab: record.bsw_lab,
+    driv_gain_liq: record.driv_gain_liq,
+    driv_gain_liq_2: (record.driv_gain_liq_2 === undefined) ? null : record.driv_gain_liq_2,
+    driv_gain_gas: record.driv_gain_gas,
     presion_cabezal: record.presion_cabezal,
     presion_casing: record.presion_casing,
     presion_linea: record.presion_linea,
     presion_macolla: record.presion_macolla,
     inv_liq: record.inv_liq,
+    inv_liq_2: (record.inv_liq_2 === undefined) ? null : record.inv_liq_2,
+    inv_liq_total: invLiqTotal,
     inv_gas: record.inv_gas,
     diluente: record.diluente
   };
@@ -357,6 +438,7 @@ app.post(API_PREFIX + '/api/datos', async (req, res) => {
   try {
     let payload = req.body;
     if (!Array.isArray(payload)) payload = [payload];
+    const hasSecondaryLiquid = await hasSecondaryLiquidColumns();
 
     const defNum = (v) => v === null || v === undefined || isNaN(parseFloat(v)) ? null : parseFloat(v);
     const defInt = (v, fallback = 0) => {
@@ -373,19 +455,24 @@ app.post(API_PREFIX + '/api/datos', async (req, res) => {
         ),
         pozo: (body.pozo_1 || body.pozo || '').toString().trim(),
         qm_liq: defNum(body.qm_liq_1),
+        qm_liq_2: defNum(body.qm_liq_2),
         qm_gas: defNum(body.qm_gas_1),
         total_liq: defNum(body.total_liq_1),
+        total_liq_2: defNum(body.total_liq_2),
         total_gas: defNum(body.total_gas_1),
         densidad_liq: defNum(body.densidad_liq_1),
+        densidad_liq_2: defNum(body.densidad_liq_2),
         densidad_gas: defNum(body.densidad_gas_1),
         densidad_lab: defNum(body.densidad_lab_1),
         temp_liq: defNum(body.temp_liq_1),
+        temp_liq_2: defNum(body.temp_liq_2),
         temp_gas: defNum(body.temp_gas_1),
         mA_pres_f_liq: defNum(body.mA_pres_f_liq_1),
         pres_f_liq: defNum(body.pres_f_liq_1),
         mA_pres_f_gas: defNum(body.mA_pres_f_gas_1),
         pres_f_gas: defNum(body.pres_f_gas_1),
         driv_gain_liq: defNum(body.driv_gain_liq_1),
+        driv_gain_liq_2: defNum(body.driv_gain_liq_2),
         driv_gain_gas: defNum(body.driv_gain_gas_1),
         apr_valv: defNum(body.apr_valv_1),
         sept_valv: defNum(body.sept_valv_1),
@@ -397,6 +484,7 @@ app.post(API_PREFIX + '/api/datos', async (req, res) => {
         presion_linea: defNum(body.presion_linea_1),
         presion_macolla: defNum(body.presion_macolla_1), // Nueva
         inv_liq: defNum(body.inv_liq_1),
+        inv_liq_2: defNum(body.inv_liq_2),
         inv_gas: defNum(body.inv_gas_1),
         ivo_liq_kg: defNum(body.ivo_liq_kg_1),
         ivo_gas_kg: defNum(body.ivo_gas_kg_1),
@@ -408,29 +496,59 @@ app.post(API_PREFIX + '/api/datos', async (req, res) => {
       };
     });
 
+    const insertColumns = [
+      'timestamp_hmi', 'equipo_id', 'pozo', 'qm_liq', 'qm_gas', 'total_liq', 'total_gas',
+      'densidad_liq', 'densidad_gas', 'densidad_lab', 'temp_liq', 'temp_gas',
+      'mA_pres_f_liq', 'pres_f_liq', 'mA_pres_f_gas', 'pres_f_gas',
+      'driv_gain_liq', 'driv_gain_gas', 'apr_valv', 'sept_valv',
+      'h2o_d', 'h2o_f', 'bsw_lab',
+      'presion_cabezal', 'presion_casing', 'presion_linea', 'presion_macolla',
+      'inv_liq', 'inv_gas', 'ivo_liq_kg', 'ivo_gas_kg', 'diluente',
+      'vdf_vel', 'vdf_tor', 'vdf_amp', 'vdf_cons'
+    ];
+
+    if (hasSecondaryLiquid) {
+      insertColumns.push(
+        'qm_liq_2',
+        'total_liq_2',
+        'densidad_liq_2',
+        'temp_liq_2',
+        'driv_gain_liq_2',
+        'inv_liq_2'
+      );
+    }
+
     const query = `
       INSERT INTO mediciones (
-        timestamp_hmi, equipo_id, pozo, qm_liq, qm_gas, total_liq, total_gas,
-        densidad_liq, densidad_gas, densidad_lab, temp_liq, temp_gas,
-        mA_pres_f_liq, pres_f_liq, mA_pres_f_gas, pres_f_gas,
-        driv_gain_liq, driv_gain_gas, apr_valv, sept_valv,
-        h2o_d, h2o_f, bsw_lab,
-        presion_cabezal, presion_casing, presion_linea, presion_macolla,
-        inv_liq, inv_gas, ivo_liq_kg, ivo_gas_kg, diluente,
-        vdf_vel, vdf_tor, vdf_amp, vdf_cons
+        ${insertColumns.join(', ')}
       ) VALUES ?
     `;
 
-    const values = records.map((r) => [
-      r.timestamp_hmi, r.equipo_id, r.pozo, r.qm_liq, r.qm_gas, r.total_liq, r.total_gas,
-      r.densidad_liq, r.densidad_gas, r.densidad_lab, r.temp_liq, r.temp_gas,
-      r.mA_pres_f_liq, r.pres_f_liq, r.mA_pres_f_gas, r.pres_f_gas,
-      r.driv_gain_liq, r.driv_gain_gas, r.apr_valv, r.sept_valv,
-      r.h2o_d, r.h2o_f, r.bsw_lab,
-      r.presion_cabezal, r.presion_casing, r.presion_linea, r.presion_macolla,
-      r.inv_liq, r.inv_gas, r.ivo_liq_kg, r.ivo_gas_kg, r.diluente,
-      r.vdf_vel, r.vdf_tor, r.vdf_amp, r.vdf_cons
-    ]);
+    const values = records.map((r) => {
+      const row = [
+        r.timestamp_hmi, r.equipo_id, r.pozo, r.qm_liq, r.qm_gas, r.total_liq, r.total_gas,
+        r.densidad_liq, r.densidad_gas, r.densidad_lab, r.temp_liq, r.temp_gas,
+        r.mA_pres_f_liq, r.pres_f_liq, r.mA_pres_f_gas, r.pres_f_gas,
+        r.driv_gain_liq, r.driv_gain_gas, r.apr_valv, r.sept_valv,
+        r.h2o_d, r.h2o_f, r.bsw_lab,
+        r.presion_cabezal, r.presion_casing, r.presion_linea, r.presion_macolla,
+        r.inv_liq, r.inv_gas, r.ivo_liq_kg, r.ivo_gas_kg, r.diluente,
+        r.vdf_vel, r.vdf_tor, r.vdf_amp, r.vdf_cons
+      ];
+
+      if (hasSecondaryLiquid) {
+        row.push(
+          r.qm_liq_2,
+          r.total_liq_2,
+          r.densidad_liq_2,
+          r.temp_liq_2,
+          r.driv_gain_liq_2,
+          r.inv_liq_2
+        );
+      }
+
+      return row;
+    });
 
     const [result] = await pool.query(query, [values]);
     res.status(201).json({ message: 'Datos HMI almacenados', registros_insertados: result.affectedRows });
@@ -455,6 +573,7 @@ async function handleDatabaseFluxcy(req, res) {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
     const timeConfig = await getSafeEquipoTimeConfig(equipoId);
+    const hasSecondaryLiquid = await hasSecondaryLiquidColumns();
 
     const fromRaw = req.query.from || new Date(Date.now() - 24 * 3600000).toISOString();
     const toRaw = req.query.to || new Date().toISOString();
@@ -473,56 +592,67 @@ async function handleDatabaseFluxcy(req, res) {
       });
     }
 
-const query = `
-  SELECT 
-    -- Truncamos a nivel de minuto (segundos = 00)
-    UNIX_TIMESTAMP(
-      DATE_FORMAT(${timeConfig.localExpr}, '%Y-%m-%d %H:%i:00')
-    ) * 1000 AS time,
-    
-    -- Formato legible para tablas o depuraciÃƒÂ³n
-    DATE_FORMAT(${timeConfig.localExpr}, '%m-%d %H:%i') AS timestamp_short,
-    
-    pozo, 
-    AVG(qm_liq) AS qm_liq, 
-    AVG(qm_gas) AS qm_gas, 
-    MAX(total_liq) AS total_liq, 
-    MAX(total_gas) AS total_gas, 
-    AVG(densidad_liq) AS densidad_liq, 
-    AVG(densidad_gas) AS densidad_gas, 
-    AVG(densidad_lab) AS densidad_lab,
-    AVG(temp_liq) AS temp_liq, 
-    AVG(temp_gas) AS temp_gas, 
-    AVG(pres_f_liq) AS pres_f_liq, 
-    AVG(pres_f_gas) AS pres_f_gas,
-    AVG(apr_valv) AS apr_valv, 
-    AVG(sept_valv) AS sept_valv,
-    AVG(bsw_lab) AS bsw_lab, 
-    AVG(h2o_d) AS h2o_d,
-    AVG(h2o_f) AS h2o_f,
-    AVG(presion_cabezal) AS presion_cabezal, 
-    AVG(presion_casing) AS presion_casing,
-    AVG(presion_linea) AS presion_linea, 
-    AVG(presion_macolla) AS presion_macolla,
-    MAX(inv_liq) AS inv_liq,
-    MAX(inv_gas) AS inv_gas,
-    MAX(ivo_liq_kg) AS ivo_liq_kg,
-    MAX(ivo_gas_kg) AS ivo_gas_kg,
-    AVG(diluente) AS diluente,
-    AVG(vdf_vel) AS vdf_vel,
-    AVG(vdf_tor) AS vdf_tor,
-    AVG(vdf_amp) AS vdf_amp,
-    AVG(vdf_cons) AS vdf_cons
-  FROM mediciones 
-  WHERE ${timeConfig.sourceColumn} BETWEEN ? AND ?
-    AND equipo_id = ?
-  
-  -- Agrupamos por bloques de 5 minutos
-  GROUP BY FLOOR(UNIX_TIMESTAMP(${timeConfig.localExpr}) / 300), pozo
-  
-  ORDER BY time DESC 
-  LIMIT 2000
-`;
+    const avgQmLiq = 'AVG(qm_liq)';
+    const avgQmLiq2 = hasSecondaryLiquid ? 'AVG(qm_liq_2)' : 'NULL';
+    const maxTotalLiq = 'MAX(total_liq)';
+    const maxTotalLiq2 = hasSecondaryLiquid ? 'MAX(total_liq_2)' : 'NULL';
+    const maxInvLiq = 'MAX(inv_liq)';
+    const maxInvLiq2 = hasSecondaryLiquid ? 'MAX(inv_liq_2)' : 'NULL';
+
+    const query = `
+      SELECT 
+        UNIX_TIMESTAMP(
+          DATE_FORMAT(${timeConfig.localExpr}, '%Y-%m-%d %H:%i:00')
+        ) * 1000 AS time,
+        DATE_FORMAT(${timeConfig.localExpr}, '%m-%d %H:%i') AS timestamp_short,
+        pozo, 
+        AVG(qm_liq) AS qm_liq,
+        ${buildOptionalColumnExpr(hasSecondaryLiquid, 'AVG(qm_liq_2)', 'qm_liq_2')},
+        ${buildCombinedValueExpr(avgQmLiq, avgQmLiq2)} AS qm_liq_total,
+        AVG(qm_gas) AS qm_gas, 
+        MAX(total_liq) AS total_liq,
+        ${buildOptionalColumnExpr(hasSecondaryLiquid, 'MAX(total_liq_2)', 'total_liq_2')},
+        ${buildCombinedValueExpr(maxTotalLiq, maxTotalLiq2)} AS total_liq_total,
+        MAX(total_gas) AS total_gas, 
+        AVG(densidad_liq) AS densidad_liq,
+        ${buildOptionalColumnExpr(hasSecondaryLiquid, 'AVG(densidad_liq_2)', 'densidad_liq_2')},
+        AVG(densidad_gas) AS densidad_gas, 
+        AVG(densidad_lab) AS densidad_lab,
+        AVG(temp_liq) AS temp_liq,
+        ${buildOptionalColumnExpr(hasSecondaryLiquid, 'AVG(temp_liq_2)', 'temp_liq_2')},
+        AVG(temp_gas) AS temp_gas, 
+        AVG(pres_f_liq) AS pres_f_liq, 
+        AVG(pres_f_gas) AS pres_f_gas,
+        AVG(driv_gain_liq) AS driv_gain_liq,
+        ${buildOptionalColumnExpr(hasSecondaryLiquid, 'AVG(driv_gain_liq_2)', 'driv_gain_liq_2')},
+        AVG(driv_gain_gas) AS driv_gain_gas,
+        AVG(apr_valv) AS apr_valv, 
+        AVG(sept_valv) AS sept_valv,
+        AVG(bsw_lab) AS bsw_lab, 
+        AVG(h2o_d) AS h2o_d,
+        AVG(h2o_f) AS h2o_f,
+        AVG(presion_cabezal) AS presion_cabezal, 
+        AVG(presion_casing) AS presion_casing,
+        AVG(presion_linea) AS presion_linea, 
+        AVG(presion_macolla) AS presion_macolla,
+        MAX(inv_liq) AS inv_liq,
+        ${buildOptionalColumnExpr(hasSecondaryLiquid, 'MAX(inv_liq_2)', 'inv_liq_2')},
+        ${buildCombinedValueExpr(maxInvLiq, maxInvLiq2)} AS inv_liq_total,
+        MAX(inv_gas) AS inv_gas,
+        MAX(ivo_liq_kg) AS ivo_liq_kg,
+        MAX(ivo_gas_kg) AS ivo_gas_kg,
+        AVG(diluente) AS diluente,
+        AVG(vdf_vel) AS vdf_vel,
+        AVG(vdf_tor) AS vdf_tor,
+        AVG(vdf_amp) AS vdf_amp,
+        AVG(vdf_cons) AS vdf_cons
+      FROM mediciones 
+      WHERE ${timeConfig.sourceColumn} BETWEEN ? AND ?
+        AND equipo_id = ?
+      GROUP BY FLOOR(UNIX_TIMESTAMP(${timeConfig.localExpr}) / 300), pozo
+      ORDER BY time DESC 
+      LIMIT 2000
+    `;
 
 
     const [rows] = await pool.execute(query, [from, to, equipoId]);
@@ -633,8 +763,12 @@ function calcularVentana(window, result) {
 
   if (deltaTimeH <= 0) return;
 
+  const firstTotalLiq = sumNullableNumbers(first.total_liq, first.total_liq_2);
+  const lastTotalLiq = sumNullableNumbers(last.total_liq, last.total_liq_2);
+  if (firstTotalLiq === null || lastTotalLiq === null) return;
+
   const prodLiqH =
-    (last.total_liq - first.total_liq) / deltaTimeH;
+    (lastTotalLiq - firstTotalLiq) / deltaTimeH;
 
   const prodGasH =
     (last.total_gas - first.total_gas) / deltaTimeH;
@@ -652,6 +786,7 @@ app.get(API_PREFIX + '/api/produccion', async (req, res) => {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
     const timeConfig = getEquipoTimeConfig(equipoId);
+    const hasSecondaryLiquid = await hasSecondaryLiquidColumns();
 
     const from = req.query.from;
     const to = req.query.to;
@@ -667,6 +802,7 @@ app.get(API_PREFIX + '/api/produccion', async (req, res) => {
       SELECT
         UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
         total_liq,
+        ${buildOptionalColumnExpr(hasSecondaryLiquid, 'total_liq_2', 'total_liq_2')},
         total_gas
       FROM mediciones
       WHERE ${timeConfig.sourceColumn} BETWEEN
@@ -687,10 +823,17 @@ app.get(API_PREFIX + '/api/produccion', async (req, res) => {
     // 1. MAPEAMOS LOS DATOS REALES REGISTRADOS
     // Esto garantiza que si el HMI dice 115 Bls, el grÃƒÂ¡fico muestre 115 Bls.
     rows.forEach(row => {
+      const liqAcum1 = toFiniteNumberOrNull(row.total_liq);
+      const liqAcum2 = toFiniteNumberOrNull(row.total_liq_2);
+      const liqAcumTotal = sumNullableNumbers(liqAcum1, liqAcum2);
+      const gasAcum = toFiniteNumberOrNull(row.total_gas);
+
       series.push({
         time: row.time,
-        liq_acum: Number(Number(row.total_liq).toFixed(2)),
-        gas_acum: Number(Number(row.total_gas).toFixed(2)),
+        liq_acum: liqAcumTotal === null ? null : Number(liqAcumTotal.toFixed(2)),
+        liq_acum_1: liqAcum1 === null ? null : Number(liqAcum1.toFixed(2)),
+        liq_acum_2: liqAcum2 === null ? null : Number(liqAcum2.toFixed(2)),
+        gas_acum: gasAcum === null ? null : Number(gasAcum.toFixed(2)),
         tipo: 'real'
       });
     });
@@ -702,26 +845,41 @@ app.get(API_PREFIX + '/api/produccion', async (req, res) => {
       const last = rows[rows.length - 1];
       
       const deltaMsTotal = last.time - first.time;
-      const deltaLiqTotal = Number(last.total_liq) - Number(first.total_liq);
-      const deltaGasTotal = Number(last.total_gas) - Number(first.total_gas);
+      const firstTotalLiq = sumNullableNumbers(first.total_liq, first.total_liq_2);
+      const lastTotalLiq = sumNullableNumbers(last.total_liq, last.total_liq_2);
+      const firstTotalGas = toFiniteNumberOrNull(first.total_gas);
+      const lastTotalGas = toFiniteNumberOrNull(last.total_gas);
+
+      const deltaLiqTotal = (firstTotalLiq === null || lastTotalLiq === null)
+        ? null
+        : (lastTotalLiq - firstTotalLiq);
+      const deltaGasTotal = (firstTotalGas === null || lastTotalGas === null)
+        ? null
+        : (lastTotalGas - firstTotalGas);
 
       // Tasa de producciÃƒÂ³n por milisegundo
-      const tasaLiqMs = deltaMsTotal > 0 ? deltaLiqTotal / deltaMsTotal : 0;
-      const tasaGasMs = deltaMsTotal > 0 ? deltaGasTotal / deltaMsTotal : 0;
+      const tasaLiqMs = deltaMsTotal > 0 && deltaLiqTotal !== null ? deltaLiqTotal / deltaMsTotal : null;
+      const tasaGasMs = deltaMsTotal > 0 && deltaGasTotal !== null ? deltaGasTotal / deltaMsTotal : null;
 
-      let currentLiq = Number(last.total_liq);
-      let currentGas = Number(last.total_gas);
+      let currentLiq = lastTotalLiq;
+      let currentGas = lastTotalGas;
       let projTime = last.time + stepMs;
 
       // Proyectamos desde el ÃƒÂºltimo dato real hasta la hora de corte (toTime)
       while (projTime <= toTime.getTime()) {
-        currentLiq += (tasaLiqMs * stepMs);
-        currentGas += (tasaGasMs * stepMs);
+        if (currentLiq !== null && tasaLiqMs !== null) {
+          currentLiq += (tasaLiqMs * stepMs);
+        }
+        if (currentGas !== null && tasaGasMs !== null) {
+          currentGas += (tasaGasMs * stepMs);
+        }
 
         series.push({
           time: projTime,
-          liq_acum: Number(currentLiq.toFixed(2)),
-          gas_acum: Number(currentGas.toFixed(2)),
+          liq_acum: currentLiq === null ? null : Number(currentLiq.toFixed(2)),
+          liq_acum_1: null,
+          liq_acum_2: null,
+          gas_acum: currentGas === null ? null : Number(currentGas.toFixed(2)),
           tipo: 'proyectado'
         });
         projTime += stepMs;
@@ -742,6 +900,7 @@ async function handleCorridaPozoCsv(req, res) {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
     const timeConfig = await getSafeEquipoTimeConfig(equipoId);
+    const hasSecondaryLiquid = await hasSecondaryLiquidColumns();
     const localExprSub = buildLocalTimeExpr(timeConfig.sourceColumn, timeConfig.targetTimezone, 'm0');
     const localExprMain = buildLocalTimeExpr(timeConfig.sourceColumn, timeConfig.targetTimezone, 'm');
 
@@ -762,9 +921,14 @@ async function handleCorridaPozoCsv(req, res) {
       SELECT
         DATE_FORMAT(FROM_UNIXTIME(bucketed.bucket_20min * 1200), '%Y-%m-%d %H:%i:%s') AS fecha_hora,
         COALESCE(MAX(m.inv_liq), 0) AS inv_liq,
+        ${hasSecondaryLiquid ? 'COALESCE(MAX(m.inv_liq_2), 0) AS inv_liq_2,' : '0 AS inv_liq_2,'}
+        ${hasSecondaryLiquid
+          ? buildCombinedValueExpr('MAX(m.inv_liq)', 'MAX(m.inv_liq_2)') + ' AS inv_liq_total,'
+          : 'COALESCE(MAX(m.inv_liq), 0) AS inv_liq_total,'}
         COALESCE(MAX(m.inv_gas), 0) AS inv_gas,
         COALESCE(MAX(m.bsw_lab), 0) AS bsw_lab,
         COALESCE(MAX(m.temp_liq), 0) AS temp_liq,
+        ${hasSecondaryLiquid ? 'COALESCE(MAX(m.temp_liq_2), 0) AS temp_liq_2,' : '0 AS temp_liq_2,'}
         COALESCE(MAX(m.presion_cabezal), 0) AS presion_cabezal,
         COALESCE(MAX(m.presion_casing), 0) AS presion_casing,
         COALESCE(MAX(m.pres_f_liq), 0) AS pres_f_liq,
@@ -804,9 +968,12 @@ async function handleCorridaPozoCsv(req, res) {
     const data = rows.map((row) => ({
       fecha_hora: row.fecha_hora,
       inv_liq: formatNum(row.inv_liq),
+      inv_liq_2: formatNum(row.inv_liq_2),
+      inv_liq_total: formatNum(row.inv_liq_total),
       inv_gas: formatNum(row.inv_gas),
       bsw_lab: formatNum(row.bsw_lab),
       temp_liq: formatNum(row.temp_liq),
+      temp_liq_2: formatNum(row.temp_liq_2),
       presion_cabezal: formatNum(row.presion_cabezal),
       presion_casing: formatNum(row.presion_casing),
       pres_f_liq: formatNum(row.pres_f_liq),
@@ -1038,6 +1205,7 @@ app.get(API_PREFIX + '/api/qm', async (req, res) => {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
     const timeConfig = getEquipoTimeConfig(equipoId);
+    const hasSecondaryLiquid = await hasSecondaryLiquidColumns();
 
     const from = req.query.from;
     const to = req.query.to;
@@ -1055,6 +1223,10 @@ app.get(API_PREFIX + '/api/qm', async (req, res) => {
       SELECT 
         UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
         qm_liq,
+        ${buildOptionalColumnExpr(hasSecondaryLiquid, 'qm_liq_2', 'qm_liq_2')},
+        ${hasSecondaryLiquid
+          ? buildCombinedValueExpr('qm_liq', 'qm_liq_2') + ' AS qm_liq_total,'
+          : 'qm_liq AS qm_liq_total,'}
         qm_gas
       FROM mediciones
       WHERE ${timeConfig.sourceColumn} BETWEEN ? AND ?
@@ -1069,26 +1241,38 @@ app.get(API_PREFIX + '/api/qm', async (req, res) => {
 
     // Ã°Å¸â€Â¥ LÃƒÂ³gica de suavizado (se mantiene igual, pero procesa todas las filas)
     if (smooth && series.length > 0) {
-      const keys = ['qm_liq', 'qm_gas'];
+      const keys = ['qm_liq', 'qm_liq_2', 'qm_liq_total', 'qm_gas'];
       let lastValidValues = {};
       
       keys.forEach(key => {
-        lastValidValues[key] = Math.max(0, series[0][key] || 0);
+        const initialValue = toFiniteNumberOrNull(series[0][key]);
+        lastValidValues[key] = initialValue === null ? null : Math.max(0, initialValue);
       });
 
       series = series.map((row) => {
-        keys.forEach(key => {
-          let currentValue = row[key];
+        const nextRow = { ...row };
 
-          if (currentValue < 0 || currentValue === null || currentValue === undefined) {
+        keys.forEach(key => {
+          let currentValue = toFiniteNumberOrNull(row[key]);
+
+          if (currentValue !== null && currentValue < 0) {
+            currentValue = null;
+          }
+
+          if (currentValue === null) {
+            if (lastValidValues[key] === null) {
+              nextRow[key] = null;
+              return;
+            }
             currentValue = lastValidValues[key];
           }
 
-          const smoothedValue = (currentValue * alpha) + (lastValidValues[key] * (1 - alpha));
+          const previousValue = lastValidValues[key] === null ? currentValue : lastValidValues[key];
+          const smoothedValue = (currentValue * alpha) + (previousValue * (1 - alpha));
           lastValidValues[key] = smoothedValue;
-          row[key] = Math.round(smoothedValue * 10000) / 10000;
+          nextRow[key] = Math.round(smoothedValue * 10000) / 10000;
         });
-        return row;
+        return nextRow;
       });
     }
 
@@ -1118,6 +1302,7 @@ app.get(API_PREFIX + '/api/rho', async (req, res) => {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
     const timeConfig = getEquipoTimeConfig(equipoId);
+    const hasSecondaryLiquid = await hasSecondaryLiquidColumns();
 
     const from = req.query.from;
     const to = req.query.to;
@@ -1132,6 +1317,7 @@ app.get(API_PREFIX + '/api/rho', async (req, res) => {
       UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
       DATE_FORMAT(${timeConfig.localExpr}, '%Y-%m-%dT%H:%i:%sZ') AS fecha_creacion_iso,
       densidad_liq AS rho_liq,
+      ${buildOptionalColumnExpr(hasSecondaryLiquid, 'densidad_liq_2', 'rho_liq_2')},
       densidad_gas AS rho_gas
     `;
 
@@ -1175,13 +1361,22 @@ app.get(API_PREFIX + '/api/total', async (req, res) => {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
     const timeConfig = getEquipoTimeConfig(equipoId);
+    const hasSecondaryLiquid = await hasSecondaryLiquidColumns();
 
     const query = `
       SELECT 
         UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
         total_liq AS totalliq,
+        ${buildOptionalColumnExpr(hasSecondaryLiquid, 'total_liq_2', 'totalliq2')},
+        ${hasSecondaryLiquid
+          ? buildCombinedValueExpr('total_liq', 'total_liq_2') + ' AS totalliq_total,'
+          : 'total_liq AS totalliq_total,'}
         total_gas AS totalgas,
         inv_liq AS vliq,
+        ${buildOptionalColumnExpr(hasSecondaryLiquid, 'inv_liq_2', 'vliq2')},
+        ${hasSecondaryLiquid
+          ? buildCombinedValueExpr('inv_liq', 'inv_liq_2') + ' AS vliq_total,'
+          : 'inv_liq AS vliq_total,'}
         inv_gas AS vgas
       FROM mediciones
       WHERE equipo_id = ?
@@ -1214,6 +1409,7 @@ app.get(API_PREFIX + '/api/vp', async (req, res) => {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
     const timeConfig = getEquipoTimeConfig(equipoId);
+    const hasSecondaryLiquid = await hasSecondaryLiquidColumns();
 
     const from = req.query.from;
     const to = req.query.to;
@@ -1227,6 +1423,7 @@ app.get(API_PREFIX + '/api/vp', async (req, res) => {
       UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
       DATE_FORMAT(${timeConfig.localExpr}, '%Y-%m-%dT%H:%i:%sZ') AS fecha_creacion_iso,
       temp_liq AS temp_liq,
+      ${buildOptionalColumnExpr(hasSecondaryLiquid, 'temp_liq_2', 'temp_liq_2')},
       temp_gas AS temp_gas,
       pres_f_gas AS psi_gas,
       pres_f_liq AS psi_liq
@@ -1272,6 +1469,7 @@ app.get(API_PREFIX + '/api/qmr', async (req, res) => {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
     const timeConfig = getEquipoTimeConfig(equipoId);
+    const hasSecondaryLiquid = await hasSecondaryLiquidColumns();
 
     const from = req.query.from;
     const to = req.query.to;
@@ -1287,6 +1485,10 @@ app.get(API_PREFIX + '/api/qmr', async (req, res) => {
       UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
       DATE_FORMAT(${timeConfig.localExpr}, '%Y-%m-%dT%H:%i:%sZ') AS fecha_creacion_iso,
       qm_liq,
+      ${buildOptionalColumnExpr(hasSecondaryLiquid, 'qm_liq_2', 'qm_liq_2')},
+      ${hasSecondaryLiquid
+        ? buildCombinedValueExpr('qm_liq', 'qm_liq_2') + ' AS qm_liq_total,'
+        : 'qm_liq AS qm_liq_total,'}
       qm_gas
     `;
 
@@ -1372,11 +1574,13 @@ app.get(API_PREFIX + '/api/rholiq', async (req, res) => {
         const equipoId = readRequiredEquipoId(req, res);
         if (equipoId === null) return;
         const timeConfig = getEquipoTimeConfig(equipoId);
+        const hasSecondaryLiquid = await hasSecondaryLiquidColumns();
 
         const query = `
             SELECT 
             UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
             densidad_liq AS densidad,
+            ${buildOptionalColumnExpr(hasSecondaryLiquid, 'densidad_liq_2', 'densidad_2')},
             pres_f_gas AS psi_gas,
             pres_f_liq AS psi_liq,
             (pres_f_liq - pres_f_gas) AS delta_p
@@ -1410,11 +1614,13 @@ app.get(API_PREFIX + '/api/densidadapi', async (req, res) => {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
     const timeConfig = getEquipoTimeConfig(equipoId);
+    const hasSecondaryLiquid = await hasSecondaryLiquidColumns();
 
     const query = `
       SELECT 
         UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
-        densidad_liq AS densidad
+        densidad_liq AS densidad,
+        ${buildOptionalColumnExpr(hasSecondaryLiquid, 'densidad_liq_2', 'densidad_2')}
       FROM mediciones
       WHERE equipo_id = ?
       ORDER BY ${timeConfig.sourceColumn} DESC
@@ -1424,16 +1630,26 @@ app.get(API_PREFIX + '/api/densidadapi', async (req, res) => {
     const [rows] = await pool.execute(query, [equipoId]);
 
     const RHO_W = 0.999016; // g/cmÃ‚Â³ @60Ã‚Â°F (ASTM/API)
-    const data = rows.map(({ time, densidad }) => {
+    const data = rows.map(({ time, densidad, densidad_2 }) => {
       const rho = Number(densidad);
+      const rho2 = toFiniteNumberOrNull(densidad_2);
       if (!Number.isFinite(rho) || rho <= 0) {
-        return { time, densidad: densidad ?? null, api: null, error: 'Densidad invÃƒÂ¡lida' };
+        return {
+          time,
+          densidad: densidad ?? null,
+          densidad_2: rho2,
+          api: null,
+          api_2: rho2 !== null && rho2 > 0 ? Number((141.5 * (RHO_W / rho2) - 131.5).toFixed(3)) : null,
+          error: 'Densidad invÃƒÂ¡lida'
+        };
       }
       const api = 141.5 * (RHO_W / rho) - 131.5;
       return {
         time,
         densidad: Number(rho.toFixed(6)),            // g/cmÃ‚Â³
-        api: Number(api.toFixed(3))                  // Ã‚Â°API
+        densidad_2: rho2 === null ? null : Number(rho2.toFixed(6)),
+        api: Number(api.toFixed(3)),                 // Ã‚Â°API
+        api_2: rho2 !== null && rho2 > 0 ? Number((141.5 * (RHO_W / rho2) - 131.5).toFixed(3)) : null
       };
     });
 
@@ -1458,6 +1674,7 @@ app.get(API_PREFIX + '/api/clockmeter_qm', async (req, res) => {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
     const timeConfig = getEquipoTimeConfig(equipoId);
+    const hasSecondaryLiquid = await hasSecondaryLiquidColumns();
 
     // Tomamos los ÃƒÂºltimos 20 registros para calcular un EMA estable
     // y que la aguja del reloj muestre un valor suavizado en tiempo real
@@ -1468,6 +1685,10 @@ app.get(API_PREFIX + '/api/clockmeter_qm', async (req, res) => {
       SELECT 
         UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
         qm_liq,
+        ${buildOptionalColumnExpr(hasSecondaryLiquid, 'qm_liq_2', 'qm_liq_2')},
+        ${hasSecondaryLiquid
+          ? buildCombinedValueExpr('qm_liq', 'qm_liq_2') + ' AS qm_liq_total,'
+          : 'qm_liq AS qm_liq_total,'}
         qm_gas
       FROM mediciones
       WHERE equipo_id = ?
@@ -1483,27 +1704,37 @@ app.get(API_PREFIX + '/api/clockmeter_qm', async (req, res) => {
 
     // Invertimos el array para procesar del mÃƒÂ¡s antiguo al mÃƒÂ¡s reciente (necesario para EMA)
     let series = rows.reverse();
-    const keys = ['qm_liq', 'qm_gas'];
+    const keys = ['qm_liq', 'qm_liq_2', 'qm_liq_total', 'qm_gas'];
     
     // LÃƒÂ³gica de Suavizado EMA
     let lastValidValues = {};
     keys.forEach(key => {
-      lastValidValues[key] = Math.max(0, series[0][key] || 0);
+      const initialValue = toFiniteNumberOrNull(series[0][key]);
+      lastValidValues[key] = initialValue === null ? null : Math.max(0, initialValue);
     });
 
     let smoothedResult = {};
 
     series.forEach((row) => {
       keys.forEach(key => {
-        let currentValue = row[key];
+        let currentValue = toFiniteNumberOrNull(row[key]);
 
         // Filtro de Outliers (Negativos o Nulos)
-        if (currentValue < 0 || currentValue === null || currentValue === undefined) {
+        if (currentValue !== null && currentValue < 0) {
+          currentValue = null;
+        }
+
+        if (currentValue === null) {
+          if (lastValidValues[key] === null) {
+            smoothedResult[key] = null;
+            return;
+          }
           currentValue = lastValidValues[key];
         }
 
         // CÃƒÂ¡lculo EMA
-        const smoothedValue = (currentValue * alpha) + (lastValidValues[key] * (1 - alpha));
+        const previousValue = lastValidValues[key] === null ? currentValue : lastValidValues[key];
+        const smoothedValue = (currentValue * alpha) + (previousValue * (1 - alpha));
         lastValidValues[key] = smoothedValue;
         
         // Guardamos el ÃƒÂºltimo valor procesado para enviarlo al reloj
@@ -1524,6 +1755,8 @@ app.get(API_PREFIX + '/api/clockmeter_qm', async (req, res) => {
       data: [{
         time: smoothedResult.time,
         qm_liq: smoothedResult.qm_liq,
+        qm_liq_2: smoothedResult.qm_liq_2,
+        qm_liq_total: smoothedResult.qm_liq_total,
         qm_gas: smoothedResult.qm_gas
       }]
     });
@@ -1543,12 +1776,14 @@ app.get(API_PREFIX + '/api/clockmeter', async (req, res) => {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
     const timeConfig = getEquipoTimeConfig(equipoId);
+    const hasSecondaryLiquid = await hasSecondaryLiquidColumns();
 
     const query = `
       SELECT 
         UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
         pres_f_liq AS psi_liq,
         temp_liq AS temp,
+        ${buildOptionalColumnExpr(hasSecondaryLiquid, 'temp_liq_2', 'temp_2')},
         pres_f_gas AS psi_gas
       FROM mediciones
       WHERE equipo_id = ?
@@ -1636,11 +1871,13 @@ app.get(API_PREFIX + '/api/temp', async (req, res) => {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
     const timeConfig = getEquipoTimeConfig(equipoId);
+    const hasSecondaryLiquid = await hasSecondaryLiquidColumns();
 
     const query = `
       SELECT 
         UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
         temp_liq AS temp_liquido,
+        ${buildOptionalColumnExpr(hasSecondaryLiquid, 'temp_liq_2', 'temp_liquido_2')},
         temp_gas AS temp_gas
       FROM mediciones
       WHERE equipo_id = ?
@@ -1649,14 +1886,16 @@ app.get(API_PREFIX + '/api/temp', async (req, res) => {
     `;
     const [rows] = await pool.execute(query, [equipoId]);
 
-    const data = rows.map(({ time, temp_liquido, temp_gas }) => {
+    const data = rows.map(({ time, temp_liquido, temp_liquido_2, temp_gas }) => {
       const tl = Number(temp_liquido);
+      const tl2 = toFiniteNumberOrNull(temp_liquido_2);
       const tg = Number(temp_gas);
 
       return {
         time,
         // mismas claves, ahora en Ã‚Â°F
         temp_liquido: Number.isFinite(tl) ? Number(cToF(tl).toFixed(2)) : null,
+        temp_liquido_2: tl2 === null ? null : Number(cToF(tl2).toFixed(2)),
         temp_gas: Number.isFinite(tg) ? Number(cToF(tg).toFixed(2)) : null
       };
     });
@@ -1712,11 +1951,13 @@ app.get(API_PREFIX + '/api/drivgain', async (req, res) => {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
     const timeConfig = getEquipoTimeConfig(equipoId);
+    const hasSecondaryLiquid = await hasSecondaryLiquidColumns();
 
     const query = `
       SELECT 
         UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
         driv_gain_liq AS drive_gain_liquido,
+        ${buildOptionalColumnExpr(hasSecondaryLiquid, 'driv_gain_liq_2', 'drive_gain_liquido_2')},
         driv_gain_gas AS drive_gain_gas
       FROM mediciones
       WHERE equipo_id = ?
