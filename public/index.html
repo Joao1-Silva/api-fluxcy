@@ -469,8 +469,8 @@
       { key: 'clockmeter', method: 'GET', path: '/api/clockmeter', title: 'Clockmeter presion/temperatura' },
       { key: 'setpvalve', method: 'GET', path: '/api/setpvalve', title: 'Setpoint valvula' },
       { key: 'possvalve', method: 'GET', path: '/api/possvalve', title: 'Posicion valvula' },
-      { key: 'temp', method: 'GET', path: '/api/temp', title: 'Temperaturas' },
-      { key: 'drivgain', method: 'GET', path: '/api/drivgain', title: 'Drive gain' },
+      { key: 'temp', method: 'GET', path: '/api/temp', title: 'Temperaturas', params: ['from', 'to'] },
+      { key: 'drivgain', method: 'GET', path: '/api/drivgain', title: 'Drive gain', params: ['from', 'to'] },
       { key: 'bsw_lab_changes', method: 'GET', path: '/api/bsw_lab_changes', title: 'Cambios BSW lab', params: ['maxRows'] },
       { key: 'densidad_lab_changes', method: 'GET', path: '/api/densidad_lab_changes', title: 'Cambios densidad lab', params: ['maxRows'] }
     ];

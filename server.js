@@ -47,6 +47,41 @@ function parseDateInput(rawValue) {
   return parsed;
 }
 
+function resolveOptionalSeriesRange(req, fallbackWindowMs) {
+  const hasFrom = req.query.from !== undefined && req.query.from !== null && String(req.query.from).trim() !== '';
+  const hasTo = req.query.to !== undefined && req.query.to !== null && String(req.query.to).trim() !== '';
+
+  if (!hasFrom && !hasTo) {
+    return { mode: 'latest' };
+  }
+
+  const fromTime = hasFrom ? parseDateInput(req.query.from) : new Date(Date.now() - fallbackWindowMs);
+  const toTime = hasTo ? parseDateInput(req.query.to) : new Date();
+
+  if (!fromTime || !toTime) {
+    return {
+      mode: 'error',
+      status: 400,
+      message: 'Formato de fecha invalido en from/to. Usa ISO8601 o epoch ms.'
+    };
+  }
+
+  if (fromTime > toTime) {
+    return {
+      mode: 'error',
+      status: 400,
+      message: 'El parametro from no puede ser mayor que to.'
+    };
+  }
+
+  return {
+    mode: 'range',
+    fromTime,
+    toTime,
+    diffHours: Math.abs(toTime - fromTime) / 36e5
+  };
+}
+
 function parseSqlDateTime(rawValue) {
   const value = String(rawValue || '').trim();
   const pad2 = (n) => String(n).padStart(2, '0');
@@ -186,6 +221,49 @@ function toFiniteNumberOrNull(value) {
   if (value === null || value === undefined || value === '') return null;
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+function toFiniteTimeOrOriginal(value) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : value;
+}
+
+function mapTempPayloadRow(row) {
+  const tl = toFiniteNumberOrNull(row.temp_liquido);
+  const tl2 = toFiniteNumberOrNull(row.temp_liquido_2);
+  const tg = toFiniteNumberOrNull(row.temp_gas);
+
+  return {
+    time: toFiniteTimeOrOriginal(row.time),
+    temp_liquido: tl === null ? null : Number(cToF(tl).toFixed(2)),
+    temp_liquido_2: tl2 === null ? null : Number(cToF(tl2).toFixed(2)),
+    temp_gas: tg === null ? null : Number(cToF(tg).toFixed(2))
+  };
+}
+
+function mapDriveGainPayloadRow(row) {
+  return {
+    time: toFiniteTimeOrOriginal(row.time),
+    drive_gain_liquido: toFiniteNumberOrNull(row.drive_gain_liquido),
+    drive_gain_liquido_2: toFiniteNumberOrNull(row.drive_gain_liquido_2),
+    drive_gain_gas: toFiniteNumberOrNull(row.drive_gain_gas)
+  };
+}
+
+function readWellNameFromPayload(body) {
+  const aliases = ['pozo_1', 'pozo', 'nombre_pozo', 'pozo_nombre', 'nombrePozo', 'well_name', 'wellName'];
+
+  for (const key of aliases) {
+    const value = body && body[key];
+    if (value === null || value === undefined) continue;
+
+    const normalized = String(value).trim();
+    if (normalized) {
+      return normalized;
+    }
+  }
+
+  return '';
 }
 
 function sumNullableNumbers() {
@@ -453,7 +531,7 @@ app.post(API_PREFIX + '/api/datos', async (req, res) => {
           body.equipo_id !== undefined ? body.equipo_id : body.Script_BG_device_id,
           0
         ),
-        pozo: (body.pozo_1 || body.pozo || '').toString().trim(),
+        pozo: readWellNameFromPayload(body),
         qm_liq: defNum(body.qm_liq_1),
         qm_liq_2: defNum(body.qm_liq_2),
         qm_gas: defNum(body.qm_gas_1),
@@ -638,7 +716,11 @@ async function handleDatabaseFluxcy(req, res) {
         MAX(inv_liq) AS inv_liq,
         ${buildOptionalColumnExpr(hasSecondaryLiquid, 'MAX(inv_liq_2)', 'inv_liq_2')},
         ${buildCombinedValueExpr(maxInvLiq, maxInvLiq2)} AS inv_liq_total,
+        MAX(inv_liq) AS ivo_liq,
+        ${buildOptionalColumnExpr(hasSecondaryLiquid, 'MAX(inv_liq_2)', 'ivo_liq_2')},
+        ${buildCombinedValueExpr(maxInvLiq, maxInvLiq2)} AS ivo_liq_total,
         MAX(inv_gas) AS inv_gas,
+        MAX(inv_gas) AS ivo_gas,
         MAX(ivo_liq_kg) AS ivo_liq_kg,
         MAX(ivo_gas_kg) AS ivo_gas_kg,
         AVG(diluente) AS diluente,
@@ -1870,39 +1952,60 @@ app.get(API_PREFIX + '/api/temp', async (req, res) => {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
-    const timeConfig = getEquipoTimeConfig(equipoId);
+    const timeConfig = await getSafeEquipoTimeConfig(equipoId);
     const hasSecondaryLiquid = await hasSecondaryLiquidColumns();
+    const range = resolveOptionalSeriesRange(req, 3600000);
 
-    const query = `
-      SELECT 
-        UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
-        temp_liq AS temp_liquido,
-        ${buildOptionalColumnExpr(hasSecondaryLiquid, 'temp_liq_2', 'temp_liquido_2')},
-        temp_gas AS temp_gas
-      FROM mediciones
-      WHERE equipo_id = ?
-      ORDER BY ${timeConfig.sourceColumn} DESC
-      LIMIT 1
+    if (range.mode === 'error') {
+      return res.status(range.status).json({ error: range.message });
+    }
+
+    const selectColumns = `
+      UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
+      temp_liq AS temp_liquido,
+      ${buildOptionalColumnExpr(hasSecondaryLiquid, 'temp_liq_2', 'temp_liquido_2')},
+      temp_gas AS temp_gas
     `;
-    const [rows] = await pool.execute(query, [equipoId]);
 
-    const data = rows.map(({ time, temp_liquido, temp_liquido_2, temp_gas }) => {
-      const tl = Number(temp_liquido);
-      const tl2 = toFiniteNumberOrNull(temp_liquido_2);
-      const tg = Number(temp_gas);
+    let rows;
+    if (range.mode === 'range') {
+      const query = `
+        SELECT
+          ${selectColumns}
+        FROM mediciones
+        WHERE ${timeConfig.sourceColumn} BETWEEN ? AND ?
+          AND equipo_id = ?
+        ORDER BY ${timeConfig.sourceColumn} ASC
+      `;
+      const [rangeRows] = await pool.execute(query, [range.fromTime, range.toTime, equipoId]);
+      rows = rangeRows;
+    } else {
+      const query = `
+        SELECT
+          ${selectColumns}
+        FROM mediciones
+        WHERE equipo_id = ?
+        ORDER BY ${timeConfig.sourceColumn} DESC
+        LIMIT 1
+      `;
+      const [latestRows] = await pool.execute(query, [equipoId]);
+      rows = latestRows;
+    }
 
-      return {
-        time,
-        // mismas claves, ahora en Ã‚Â°F
-        temp_liquido: Number.isFinite(tl) ? Number(cToF(tl).toFixed(2)) : null,
-        temp_liquido_2: tl2 === null ? null : Number(cToF(tl2).toFixed(2)),
-        temp_gas: Number.isFinite(tg) ? Number(cToF(tg).toFixed(2)) : null
-      };
-    });
+    const data = rows.map(mapTempPayloadRow);
 
     res.setHeader('Content-Type', 'application/json');
     res.json({
-      meta: { tipo: 'temp', descripcion: 'Temperatura del lÃƒÂ­quido y gas (Ã‚Â°F)', total: data.length, timezone: timeConfig.timezoneLabel },
+      meta: {
+        tipo: 'temp',
+        descripcion: 'Temperatura del lÃƒÂ­quido y gas (Ã‚Â°F)',
+        total: data.length,
+        historical: range.mode === 'range',
+        desde: range.mode === 'range' ? range.fromTime.toISOString() : null,
+        hasta: range.mode === 'range' ? range.toTime.toISOString() : null,
+        rango_horas: range.mode === 'range' ? range.diffHours.toFixed(2) : null,
+        timezone: timeConfig.timezoneLabel
+      },
       data
     });
   } catch (error) {
@@ -1950,25 +2053,58 @@ app.get(API_PREFIX + '/api/drivgain', async (req, res) => {
   try {
     const equipoId = readRequiredEquipoId(req, res);
     if (equipoId === null) return;
-    const timeConfig = getEquipoTimeConfig(equipoId);
+    const timeConfig = await getSafeEquipoTimeConfig(equipoId);
     const hasSecondaryLiquid = await hasSecondaryLiquidColumns();
+    const range = resolveOptionalSeriesRange(req, 3600000);
 
-    const query = `
-      SELECT 
-        UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
-        driv_gain_liq AS drive_gain_liquido,
-        ${buildOptionalColumnExpr(hasSecondaryLiquid, 'driv_gain_liq_2', 'drive_gain_liquido_2')},
-        driv_gain_gas AS drive_gain_gas
-      FROM mediciones
-      WHERE equipo_id = ?
-      ORDER BY ${timeConfig.sourceColumn} DESC
-      LIMIT 1
+    if (range.mode === 'error') {
+      return res.status(range.status).json({ error: range.message });
+    }
+
+    const selectColumns = `
+      UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
+      driv_gain_liq AS drive_gain_liquido,
+      ${buildOptionalColumnExpr(hasSecondaryLiquid, 'driv_gain_liq_2', 'drive_gain_liquido_2')},
+      driv_gain_gas AS drive_gain_gas
     `;
-    const [rows] = await pool.execute(query, [equipoId]);
+
+    let rows;
+    if (range.mode === 'range') {
+      const query = `
+        SELECT
+          ${selectColumns}
+        FROM mediciones
+        WHERE ${timeConfig.sourceColumn} BETWEEN ? AND ?
+          AND equipo_id = ?
+        ORDER BY ${timeConfig.sourceColumn} ASC
+      `;
+      const [rangeRows] = await pool.execute(query, [range.fromTime, range.toTime, equipoId]);
+      rows = rangeRows;
+    } else {
+      const query = `
+        SELECT
+          ${selectColumns}
+        FROM mediciones
+        WHERE equipo_id = ?
+        ORDER BY ${timeConfig.sourceColumn} DESC
+        LIMIT 1
+      `;
+      const [latestRows] = await pool.execute(query, [equipoId]);
+      rows = latestRows;
+    }
 
     res.json({
-      meta: { tipo: 'drivgain', descripcion: 'Drive Gain lÃƒÂ­quido y gas', total: rows.length, timezone: timeConfig.timezoneLabel },
-      data: rows
+      meta: {
+        tipo: 'drivgain',
+        descripcion: 'Drive Gain lÃƒÂ­quido y gas',
+        total: rows.length,
+        historical: range.mode === 'range',
+        desde: range.mode === 'range' ? range.fromTime.toISOString() : null,
+        hasta: range.mode === 'range' ? range.toTime.toISOString() : null,
+        rango_horas: range.mode === 'range' ? range.diffHours.toFixed(2) : null,
+        timezone: timeConfig.timezoneLabel
+      },
+      data: rows.map(mapDriveGainPayloadRow)
     });
   } catch (error) {
     console.error('Error en /api/drivgain:', error);
