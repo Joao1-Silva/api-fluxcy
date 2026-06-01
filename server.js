@@ -82,6 +82,54 @@ function resolveOptionalSeriesRange(req, fallbackWindowMs) {
   };
 }
 
+function buildRangeAwareSeriesMeta(options) {
+  const range = options.range;
+  return {
+    tipo: options.tipo,
+    descripcion: options.descripcion,
+    total: options.total,
+    historical: range.mode === 'range',
+    desde: range.mode === 'range' ? range.fromTime.toISOString() : null,
+    hasta: range.mode === 'range' ? range.toTime.toISOString() : null,
+    rango_horas: range.mode === 'range' ? range.diffHours.toFixed(2) : null,
+    timezone: options.timezoneLabel
+  };
+}
+
+async function fetchRangeAwareSeriesRows(options) {
+  const range = resolveOptionalSeriesRange(options.req, options.fallbackWindowMs || 3600000);
+  if (range.mode === 'error') {
+    return { range, rows: null };
+  }
+
+  let rows;
+  if (range.mode === 'range') {
+    const rangeQuery = `
+      SELECT
+        ${options.selectColumns}
+      FROM mediciones
+      WHERE ${options.timeConfig.sourceColumn} BETWEEN ? AND ?
+        AND equipo_id = ?
+      ORDER BY ${options.timeConfig.sourceColumn} ASC
+    `;
+    const [rangeRows] = await pool.execute(rangeQuery, [range.fromTime, range.toTime, options.equipoId]);
+    rows = rangeRows;
+  } else {
+    const latestQuery = `
+      SELECT
+        ${options.selectColumns}
+      FROM mediciones
+      WHERE equipo_id = ?
+      ORDER BY ${options.timeConfig.sourceColumn} DESC
+      LIMIT 1
+    `;
+    const [latestRows] = await pool.execute(latestQuery, [options.equipoId]);
+    rows = latestRows;
+  }
+
+  return { range, rows };
+}
+
 function parseSqlDateTime(rawValue) {
   const value = String(rawValue || '').trim();
   const pad2 = (n) => String(n).padStart(2, '0');
@@ -1954,11 +2002,6 @@ app.get(API_PREFIX + '/api/temp', async (req, res) => {
     if (equipoId === null) return;
     const timeConfig = await getSafeEquipoTimeConfig(equipoId);
     const hasSecondaryLiquid = await hasSecondaryLiquidColumns();
-    const range = resolveOptionalSeriesRange(req, 3600000);
-
-    if (range.mode === 'error') {
-      return res.status(range.status).json({ error: range.message });
-    }
 
     const selectColumns = `
       UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
@@ -1967,45 +2010,29 @@ app.get(API_PREFIX + '/api/temp', async (req, res) => {
       temp_gas AS temp_gas
     `;
 
-    let rows;
-    if (range.mode === 'range') {
-      const query = `
-        SELECT
-          ${selectColumns}
-        FROM mediciones
-        WHERE ${timeConfig.sourceColumn} BETWEEN ? AND ?
-          AND equipo_id = ?
-        ORDER BY ${timeConfig.sourceColumn} ASC
-      `;
-      const [rangeRows] = await pool.execute(query, [range.fromTime, range.toTime, equipoId]);
-      rows = rangeRows;
-    } else {
-      const query = `
-        SELECT
-          ${selectColumns}
-        FROM mediciones
-        WHERE equipo_id = ?
-        ORDER BY ${timeConfig.sourceColumn} DESC
-        LIMIT 1
-      `;
-      const [latestRows] = await pool.execute(query, [equipoId]);
-      rows = latestRows;
+    const result = await fetchRangeAwareSeriesRows({
+      req,
+      equipoId,
+      timeConfig,
+      selectColumns,
+      fallbackWindowMs: 3600000
+    });
+
+    if (result.range.mode === 'error') {
+      return res.status(result.range.status).json({ error: result.range.message });
     }
 
-    const data = rows.map(mapTempPayloadRow);
+    const data = result.rows.map(mapTempPayloadRow);
 
     res.setHeader('Content-Type', 'application/json');
     res.json({
-      meta: {
+      meta: buildRangeAwareSeriesMeta({
         tipo: 'temp',
         descripcion: 'Temperatura del lÃƒÂ­quido y gas (Ã‚Â°F)',
         total: data.length,
-        historical: range.mode === 'range',
-        desde: range.mode === 'range' ? range.fromTime.toISOString() : null,
-        hasta: range.mode === 'range' ? range.toTime.toISOString() : null,
-        rango_horas: range.mode === 'range' ? range.diffHours.toFixed(2) : null,
-        timezone: timeConfig.timezoneLabel
-      },
+        range: result.range,
+        timezoneLabel: timeConfig.timezoneLabel
+      }),
       data
     });
   } catch (error) {
@@ -2055,11 +2082,6 @@ app.get(API_PREFIX + '/api/drivgain', async (req, res) => {
     if (equipoId === null) return;
     const timeConfig = await getSafeEquipoTimeConfig(equipoId);
     const hasSecondaryLiquid = await hasSecondaryLiquidColumns();
-    const range = resolveOptionalSeriesRange(req, 3600000);
-
-    if (range.mode === 'error') {
-      return res.status(range.status).json({ error: range.message });
-    }
 
     const selectColumns = `
       UNIX_TIMESTAMP(${timeConfig.localExpr}) * 1000 AS time,
@@ -2068,43 +2090,27 @@ app.get(API_PREFIX + '/api/drivgain', async (req, res) => {
       driv_gain_gas AS drive_gain_gas
     `;
 
-    let rows;
-    if (range.mode === 'range') {
-      const query = `
-        SELECT
-          ${selectColumns}
-        FROM mediciones
-        WHERE ${timeConfig.sourceColumn} BETWEEN ? AND ?
-          AND equipo_id = ?
-        ORDER BY ${timeConfig.sourceColumn} ASC
-      `;
-      const [rangeRows] = await pool.execute(query, [range.fromTime, range.toTime, equipoId]);
-      rows = rangeRows;
-    } else {
-      const query = `
-        SELECT
-          ${selectColumns}
-        FROM mediciones
-        WHERE equipo_id = ?
-        ORDER BY ${timeConfig.sourceColumn} DESC
-        LIMIT 1
-      `;
-      const [latestRows] = await pool.execute(query, [equipoId]);
-      rows = latestRows;
+    const result = await fetchRangeAwareSeriesRows({
+      req,
+      equipoId,
+      timeConfig,
+      selectColumns,
+      fallbackWindowMs: 3600000
+    });
+
+    if (result.range.mode === 'error') {
+      return res.status(result.range.status).json({ error: result.range.message });
     }
 
     res.json({
-      meta: {
+      meta: buildRangeAwareSeriesMeta({
         tipo: 'drivgain',
         descripcion: 'Drive Gain lÃƒÂ­quido y gas',
-        total: rows.length,
-        historical: range.mode === 'range',
-        desde: range.mode === 'range' ? range.fromTime.toISOString() : null,
-        hasta: range.mode === 'range' ? range.toTime.toISOString() : null,
-        rango_horas: range.mode === 'range' ? range.diffHours.toFixed(2) : null,
-        timezone: timeConfig.timezoneLabel
-      },
-      data: rows.map(mapDriveGainPayloadRow)
+        total: result.rows.length,
+        range: result.range,
+        timezoneLabel: timeConfig.timezoneLabel
+      }),
+      data: result.rows.map(mapDriveGainPayloadRow)
     });
   } catch (error) {
     console.error('Error en /api/drivgain:', error);
