@@ -56,3 +56,39 @@ CREATE TABLE IF NOT EXISTS mediciones (
     INDEX idx_mediciones_equipo_pozo_tiempo (equipo_id, pozo, timestamp_hmi)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   COMMENT='Tabla de mediciones recibidas por la API desde HMI/Lua';
+
+CREATE TABLE IF NOT EXISTS usuarios (
+    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    username VARCHAR(80) NOT NULL,
+    email VARCHAR(254) NULL,
+    contact_number VARCHAR(30) NULL,
+    password_hash VARCHAR(255) NOT NULL,
+    display_name VARCHAR(120) NOT NULL,
+    role ENUM('superadmin', 'supervisor', 'welltech') NOT NULL DEFAULT 'supervisor',
+    api_profile ENUM('DEFAULT', 'WELLTECH') NOT NULL DEFAULT 'DEFAULT',
+    allowed_equipo_ids JSON NOT NULL,
+    default_equipo_id INT NOT NULL DEFAULT 1,
+    password_change_required BOOLEAN NOT NULL DEFAULT TRUE,
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    password_changed_at TIMESTAMP NULL DEFAULT NULL,
+    last_login_at TIMESTAMP NULL DEFAULT NULL,
+
+    UNIQUE KEY uq_usuarios_username (username),
+    UNIQUE KEY uq_usuarios_email (email),
+    INDEX idx_usuarios_active (active)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  COMMENT='Usuarios autorizados para FluxControl';
+
+-- INSERT IGNORE evita restablecer claves que ya hayan sido cambiadas.
+INSERT IGNORE INTO usuarios
+    (username, email, contact_number, password_hash, display_name, role, api_profile,
+     allowed_equipo_ids, default_equipo_id, password_change_required, active)
+VALUES
+    ('ramong', NULL, NULL, '$2b$12$OTCsxzrjmHNZtK8lsT2c.uK7L1nGKOKaKIjEKM2L8n16UNHUisFzm',
+     'ramong', 'superadmin', 'DEFAULT', JSON_ARRAY(1, 2, 3), 1, TRUE, TRUE),
+    ('shoaojs', NULL, NULL, '$2b$12$DLTL/U1M3Gfbx7nP3sf55eUJkQLgkbYGEebFblnwq4MNHlF6AQLTq',
+     'shoaojs', 'superadmin', 'DEFAULT', JSON_ARRAY(1, 2, 3), 1, TRUE, TRUE),
+    ('supv', NULL, NULL, '$2b$12$CwssjiZuyGbow0o2VkiXsu3sRAbOYRGS85bgk.c89PjhhHjWmzEl6',
+     'Supervisor Sermaca', 'supervisor', 'DEFAULT', JSON_ARRAY(1, 3), 1, TRUE, TRUE);

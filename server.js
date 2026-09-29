@@ -4,6 +4,7 @@
 const express = require('express');
 const cors = require('cors');
 const mysql = require('mysql2/promise');
+const bcrypt = require('bcryptjs');
 const http = require('http');
 const { Server } = require('socket.io');
 const path = require('path');
@@ -374,6 +375,36 @@ const pool = mysql.createPool({
   queueLimit: 0,
   ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false
 });
+
+function normalizeUsername(value) {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
+
+function parseAllowedEquipoIds(value) {
+  let candidate = value;
+  if (typeof candidate === 'string') {
+    try {
+      candidate = JSON.parse(candidate);
+    } catch {
+      return [];
+    }
+  }
+
+  if (!Array.isArray(candidate)) return [];
+  return [...new Set(candidate.map(Number).filter((item) => Number.isInteger(item) && item > 0))];
+}
+
+function toAuthUser(row) {
+  return {
+    username: row.username,
+    displayName: row.display_name,
+    role: row.role,
+    apiProfile: row.api_profile,
+    allowedEquipoIds: parseAllowedEquipoIds(row.allowed_equipo_ids),
+    defaultEquipoId: row.default_equipo_id,
+    passwordChangeRequired: Boolean(row.password_change_required)
+  };
+}
 
 let hasFechaCreacionColumnCache = null;
 let hasSecondaryLiquidColumnsCache = null;
@@ -1195,6 +1226,88 @@ app.get(API_PREFIX + '/api/realtime/bootstrap', async (req, res) => {
 
 
 // Health check
+app.post(API_PREFIX + '/api/auth/login', async function (req, res) {
+  const username = normalizeUsername(req.body && req.body.username);
+  const password = req.body && typeof req.body.password === 'string' ? req.body.password : '';
+
+  if (!username || !password || username.length > 80 || password.length > 200) {
+    res.status(400).json({ message: 'Credenciales invalidas.' });
+    return;
+  }
+
+  try {
+    const [rows] = await pool.execute(
+      `SELECT username, password_hash, display_name, role, api_profile,
+              allowed_equipo_ids, default_equipo_id, password_change_required
+       FROM usuarios
+       WHERE username = ? AND active = 1
+       LIMIT 1`,
+      [username]
+    );
+    const userRow = rows[0];
+    const validPassword = userRow ? await bcrypt.compare(password, userRow.password_hash) : false;
+
+    if (!userRow || !validPassword) {
+      res.status(401).json({ message: 'Credenciales invalidas.' });
+      return;
+    }
+
+    await pool.execute('UPDATE usuarios SET last_login_at = CURRENT_TIMESTAMP WHERE username = ?', [username]);
+    res.json({ ok: true, user: toAuthUser(userRow) });
+  } catch (error) {
+    console.error('Error al autenticar usuario:', error);
+    res.status(500).json({ message: 'No fue posible autenticar al usuario.' });
+  }
+});
+
+app.post(API_PREFIX + '/api/auth/change-password', async function (req, res) {
+  const username = normalizeUsername(req.body && req.body.username);
+  const currentPassword = req.body && typeof req.body.currentPassword === 'string' ? req.body.currentPassword : '';
+  const newPassword = req.body && typeof req.body.newPassword === 'string' ? req.body.newPassword : '';
+
+  if (!username || !currentPassword || newPassword.length < 8 || newPassword.length > 200) {
+    res.status(400).json({ message: 'La nueva clave debe tener entre 8 y 200 caracteres.' });
+    return;
+  }
+
+  if (currentPassword === newPassword) {
+    res.status(400).json({ message: 'La nueva clave debe ser distinta a la actual.' });
+    return;
+  }
+
+  try {
+    const [rows] = await pool.execute(
+      `SELECT username, password_hash, display_name, role, api_profile,
+              allowed_equipo_ids, default_equipo_id, password_change_required
+       FROM usuarios
+       WHERE username = ? AND active = 1
+       LIMIT 1`,
+      [username]
+    );
+    const userRow = rows[0];
+    const validPassword = userRow ? await bcrypt.compare(currentPassword, userRow.password_hash) : false;
+
+    if (!userRow || !validPassword) {
+      res.status(401).json({ message: 'La clave actual es incorrecta.' });
+      return;
+    }
+
+    const passwordHash = await bcrypt.hash(newPassword, 12);
+    await pool.execute(
+      `UPDATE usuarios
+       SET password_hash = ?, password_change_required = 0, password_changed_at = CURRENT_TIMESTAMP
+       WHERE username = ?`,
+      [passwordHash, username]
+    );
+
+    userRow.password_change_required = 0;
+    res.json({ ok: true, user: toAuthUser(userRow) });
+  } catch (error) {
+    console.error('Error al cambiar clave:', error);
+    res.status(500).json({ message: 'No fue posible actualizar la clave.' });
+  }
+});
+
 app.get(API_PREFIX + '/health', function (req, res) {
   res.json({ status: 'OK', timestamp: new Date().toISOString() });
 });
