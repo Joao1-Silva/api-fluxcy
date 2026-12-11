@@ -8,6 +8,7 @@ const bcrypt = require('bcryptjs');
 const http = require('http');
 const { Server } = require('socket.io');
 const path = require('path');
+const { createHash, timingSafeEqual } = require('node:crypto');
 
 const app = express();
 const server = http.createServer(app);
@@ -515,6 +516,8 @@ function mapMeasurementForRealtime(record) {
     temp_gas: record.temp_gas,
     pres_f_liq: record.pres_f_liq,
     pres_f_gas: record.pres_f_gas,
+    mA_pres_f_liq: record.mA_pres_f_liq ?? null,
+    mA_pres_f_gas: record.mA_pres_f_gas ?? null,
     bsw_lab: record.bsw_lab,
     driv_gain_liq: record.driv_gain_liq,
     driv_gain_liq_2: (record.driv_gain_liq_2 === undefined) ? null : record.driv_gain_liq_2,
@@ -756,12 +759,12 @@ async function handleDatabaseFluxcy(req, res) {
     const maxInvLiq = 'MAX(inv_liq)';
     const maxInvLiq2 = hasSecondaryLiquid ? 'MAX(inv_liq_2)' : 'NULL';
 
+    // Materialize the five-minute bucket so MySQL 5.7 ONLY_FULL_GROUP_BY
+    // accepts both timestamp projections and each well keeps its own series.
     const query = `
       SELECT 
-        UNIX_TIMESTAMP(
-          DATE_FORMAT(${timeConfig.localExpr}, '%Y-%m-%d %H:%i:00')
-        ) * 1000 AS time,
-        DATE_FORMAT(${timeConfig.localExpr}, '%m-%d %H:%i') AS timestamp_short,
+        CAST(MIN(reading_epoch) * 1000 AS UNSIGNED) AS time,
+        DATE_FORMAT(FROM_UNIXTIME(MIN(reading_epoch)), '%m-%d %H:%i') AS timestamp_short,
         pozo, 
         AVG(qm_liq) AS qm_liq,
         ${buildOptionalColumnExpr(hasSecondaryLiquid, 'AVG(qm_liq_2)', 'qm_liq_2')},
@@ -780,6 +783,8 @@ async function handleDatabaseFluxcy(req, res) {
         AVG(temp_gas) AS temp_gas, 
         AVG(pres_f_liq) AS pres_f_liq, 
         AVG(pres_f_gas) AS pres_f_gas,
+        AVG(mA_pres_f_liq) AS mA_pres_f_liq,
+        AVG(mA_pres_f_gas) AS mA_pres_f_gas,
         AVG(driv_gain_liq) AS driv_gain_liq,
         ${buildOptionalColumnExpr(hasSecondaryLiquid, 'AVG(driv_gain_liq_2)', 'driv_gain_liq_2')},
         AVG(driv_gain_gas) AS driv_gain_gas,
@@ -807,10 +812,15 @@ async function handleDatabaseFluxcy(req, res) {
         AVG(vdf_tor) AS vdf_tor,
         AVG(vdf_amp) AS vdf_amp,
         AVG(vdf_cons) AS vdf_cons
-      FROM mediciones 
-      WHERE ${timeConfig.sourceColumn} BETWEEN ? AND ?
-        AND equipo_id = ?
-      GROUP BY FLOOR(UNIX_TIMESTAMP(${timeConfig.localExpr}) / 300), pozo
+      FROM (
+        SELECT mediciones.*,
+          UNIX_TIMESTAMP(${timeConfig.localExpr}) AS reading_epoch,
+          FLOOR(UNIX_TIMESTAMP(${timeConfig.localExpr}) / 300) * 300 AS history_bucket
+        FROM mediciones
+        WHERE ${timeConfig.sourceColumn} BETWEEN ? AND ?
+          AND equipo_id = ?
+      ) AS history_rows
+      GROUP BY history_bucket, pozo
       ORDER BY time DESC 
       LIMIT 2000
     `;
@@ -828,6 +838,38 @@ async function handleDatabaseFluxcy(req, res) {
 
 app.get(API_PREFIX + '/api/databasefluxcy', handleDatabaseFluxcy);
 app.get('/api_aguilera/api/databasefluxcy', handleDatabaseFluxcy);
+
+// Private service-to-service feed for the authenticated dashboard export.
+// It never accepts another equipo and never substitutes aggregates for raw rows.
+app.get(API_PREFIX + '/api/datos/crudos-wt04', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const expected = process.env.WT04_RAW_DATA_TOKEN;
+  if (!expected || expected.length < 32) return res.status(503).json({ error: 'Exportacion no configurada' });
+  const digest = (value) => createHash('sha256').update(value).digest();
+  if (!timingSafeEqual(digest(req.get('x-wt04-export-token') || ''), digest(expected))) {
+    return res.status(401).json({ error: 'Exportacion no autorizada' });
+  }
+  if (readRequiredEquipoId(req, res) !== 14) {
+    if (!res.headersSent) res.status(403).json({ error: 'Exportacion exclusiva para WT-04' });
+    return;
+  }
+  const from = parseDateInput(req.query.from);
+  const to = parseDateInput(req.query.to);
+  if (!from || !to || to <= from || to - from > 12 * 3600000) {
+    return res.status(400).json({ error: 'Indica un rango valido de hasta 12 horas' });
+  }
+  try {
+    const [rows] = await pool.execute(
+      'SELECT * FROM mediciones WHERE equipo_id = ? AND fecha_creacion BETWEEN ? AND ? ORDER BY fecha_creacion ASC, id ASC LIMIT 20001',
+      [14, from, to],
+    );
+    if (rows.length > 20000) return res.status(400).json({ error: 'Hay mas de 20000 lecturas; selecciona un rango mas corto' });
+    return res.json({ rows });
+  } catch (error) {
+    console.error('Error consultando datos crudos WT-04:', error);
+    return res.status(500).json({ error: 'No fue posible consultar datos crudos' });
+  }
+});
 
 app.get(API_PREFIX + '/api/equipos', async (req, res) => {
   try {

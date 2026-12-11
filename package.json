@@ -4,6 +4,8 @@
   "description": "API para recibir y consultar datos de HMI Wecon",
   "main": "server.js",
   "scripts": {
+    "test": "node --test tests/*.test.js",
+    "user:create-wt04-supervisor": "node scripts/create-wt04-supervisor.js",
     "start": "node server.js",
     "dev": "nodemon server.js",
     "build": "echo 'No build step required'",

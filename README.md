@@ -987,3 +987,28 @@ pm2 stop hmi-api
 # Eliminar la aplicación de PM2
 pm2 delete hmi-api
 ```
+
+## WT-04 (`equipo_id=14`)
+
+- Para que el dashboard muestre el nombre del pozo, el IPC debe incluir `pozo_1`
+  (o `pozo`) **en cada objeto de medición** que envíe a `POST /fluxcy/api/datos`.
+  La etiqueta local en pantalla no se transmite automáticamente. Ejemplo de los
+  campos relevantes dentro del JSON existente: `{"equipo_id":14,"pozo_1":"NOMBRE-DEL-POZO"}`.
+  Verifica con `GET /fluxcy/api/datos/ultimo?equipo_id=14`: `pozo` debe coincidir.
+  Una cadena vacía indica que ese registro llegó sin un nombre reconocido; no se
+  copia el nombre de un registro anterior.
+- La presión de separación puede llegar por `pres_f_liq_1` o `pres_f_gas_1`.
+  Envía el canal inactivo como `null` u omítelo. Si el IPC necesita enviar ambos,
+  incluye `mA_pres_f_liq_1` y `mA_pres_f_gas_1` para distinguir la señal activa.
+- Para crear `supv_wt04`, ejecuta `npm run user:create-wt04-supervisor` **en el
+  terminal privado del contenedor de esta API**, con `DB_HOST`, `DB_USER`,
+  `DB_PASSWORD` y `DB_NAME` ya configurados. El comando crea una sola cuenta
+  con rol `supervisor`, equipo predeterminado y asignación exclusiva `14`, y
+  muestra su clave temporal una sola vez. La cuenta debe cambiarla al entrar.
+  Si ya existe, el comando no modifica la cuenta. No guardes la clave en Git.
+- CSV de datos crudos: configura `WT04_RAW_DATA_TOKEN` con el mismo valor
+  aleatorio de al menos 32 caracteres en la API y el dashboard. En el
+  dashboard configura `WT04_RAW_API_BASE_URL` apuntando a la URL **interna** de
+  esta API, incluyendo `/fluxcy/api`. El secreto se envía solo entre servidores.
+  El CSV permite rangos de hasta 12 horas y como máximo 20 000 lecturas sin
+  agrupar. Los valores crudos mantienen sus unidades de origen.
