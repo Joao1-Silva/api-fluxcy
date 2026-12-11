@@ -8,7 +8,7 @@ const bcrypt = require('bcryptjs');
 const http = require('http');
 const { Server } = require('socket.io');
 const path = require('path');
-const { createHash, timingSafeEqual } = require('node:crypto');
+const { verifyWt04ExportProof } = require('./wt04-export-proof');
 
 const app = express();
 const server = http.createServer(app);
@@ -843,12 +843,6 @@ app.get('/api_aguilera/api/databasefluxcy', handleDatabaseFluxcy);
 // It never accepts another equipo and never substitutes aggregates for raw rows.
 app.get(API_PREFIX + '/api/datos/crudos-wt04', async (req, res) => {
   res.set('Cache-Control', 'no-store');
-  const expected = process.env.WT04_RAW_DATA_TOKEN;
-  if (!expected || expected.length < 32) return res.status(503).json({ error: 'Exportacion no configurada' });
-  const digest = (value) => createHash('sha256').update(value).digest();
-  if (!timingSafeEqual(digest(req.get('x-wt04-export-token') || ''), digest(expected))) {
-    return res.status(401).json({ error: 'Exportacion no autorizada' });
-  }
   if (readRequiredEquipoId(req, res) !== 14) {
     if (!res.headersSent) res.status(403).json({ error: 'Exportacion exclusiva para WT-04' });
     return;
@@ -857,6 +851,13 @@ app.get(API_PREFIX + '/api/datos/crudos-wt04', async (req, res) => {
   const to = parseDateInput(req.query.to);
   if (!from || !to || to <= from || to - from > 12 * 3600000) {
     return res.status(400).json({ error: 'Indica un rango valido de hasta 12 horas' });
+  }
+  try {
+    if (!await verifyWt04ExportProof(req.get('x-wt04-export-proof'), from, to)) {
+      return res.status(401).json({ error: 'Exportacion no autorizada' });
+    }
+  } catch {
+    return res.status(503).json({ error: 'No se pudo verificar la autorizacion del dashboard. Intenta nuevamente.' });
   }
   try {
     const [rows] = await pool.execute(

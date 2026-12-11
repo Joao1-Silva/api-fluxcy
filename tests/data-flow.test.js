@@ -2,6 +2,7 @@
 
 // Route-level tests never connect to MySQL or send measurements to production.
 const assert = require('node:assert/strict');
+const { generateKeyPairSync, sign } = require('node:crypto');
 const { once } = require('node:events');
 const { after, test } = require('node:test');
 const mysql = require('mysql2/promise');
@@ -100,18 +101,31 @@ test('persists pozo_1 from the WT-04 IPC as a trimmed well name', async () => {
   assert.equal(params[0][0][columns.indexOf('pozo')], 'POZO-PRUEBA');
 });
 
-test('raw export requires the service credential, equipo 14 and a bounded range', async () => {
-  process.env.WT04_RAW_DATA_TOKEN = 'local-unit-test-token-not-for-production';
+test('raw export requires a dashboard signature scoped to equipo 14, range and expiration', async () => {
+  const fetchBefore = global.fetch;
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  global.fetch = (input, options) => input === 'https://dashboard.fluxcy.xyz/api/reports/wt04-key'
+    ? Promise.resolve(Response.json({ key: publicKey.export({ type: 'spki', format: 'der' }).toString('base64url') }))
+    : fetchBefore(input, options);
   try {
     const root = '/fluxcy/api/datos/crudos-wt04';
-    const range = '&from=2026-12-11T10:00:00Z&to=2026-12-11T11:00:00Z';
-    const headers = { 'x-wt04-export-token': process.env.WT04_RAW_DATA_TOKEN };
+    const from = '2026-12-11T10:00:00.000Z';
+    const to = '2026-12-11T11:00:00.000Z';
+    const range = `&from=${from}&to=${to}`;
+    const now = Math.floor(Date.now() / 1000);
+    function proof(expiry) {
+      const payload = Buffer.from(`fluxcy:wt04-raw:v1\n14\n${from}\n${to}\n${expiry}`);
+      return { 'x-wt04-export-proof': `${expiry}.${sign(null, payload, privateKey).toString('base64url')}` };
+    }
+    const headers = proof(now + 30);
     assert.equal((await request(`${root}?equipo_id=14${range}`)).status, 401);
     assert.equal((await request(`${root}?equipo_id=3${range}`, { headers })).status, 403);
     assert.equal((await request(`${root}?equipo_id=14`, { headers })).status, 400);
+    assert.equal((await request(`${root}?equipo_id=14${range}`, { headers: proof(now - 1) })).status, 401);
+    assert.equal((await request(`${root}?equipo_id=14&from=${from}&to=2026-12-11T12:00:00Z`, { headers })).status, 401);
     const response = await request(`${root}?equipo_id=14${range}`, { headers });
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), { rows: [] });
     assert.equal(calls.findLast(({ sql }) => /LIMIT 20001/.test(sql)).params[0], 14);
-  } finally { delete process.env.WT04_RAW_DATA_TOKEN; }
+  } finally { global.fetch = fetchBefore; }
 });
