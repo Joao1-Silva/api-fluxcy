@@ -18,6 +18,8 @@ const API_PREFIX = '/fluxcy';
 const VZLA_TZ = 'America/Caracas';
 const VZLA_LOCALE = 'es-VE';
 const SOCKET_PATH = process.env.SOCKET_IO_PATH || (API_PREFIX + '/socket.io');
+const WT04_EXPORT_MAX_HOURS = 25;
+const WT04_EXPORT_MAX_ROWS = 50_000;
 const parsedQueryTimeOffsetHours = parseInt(process.env.QUERY_TIME_OFFSET_HOURS || '4', 10);
 const QUERY_TIME_OFFSET_HOURS = Number.isFinite(parsedQueryTimeOffsetHours) ? parsedQueryTimeOffsetHours : 3;
 
@@ -849,8 +851,8 @@ app.get(API_PREFIX + '/api/datos/crudos-wt04', async (req, res) => {
   }
   const from = parseDateInput(req.query.from);
   const to = parseDateInput(req.query.to);
-  if (!from || !to || to <= from || to - from > 12 * 3600000) {
-    return res.status(400).json({ error: 'Indica un rango valido de hasta 12 horas' });
+  if (!from || !to || to <= from || to - from > WT04_EXPORT_MAX_HOURS * 60 * 60_000) {
+    return res.status(400).json({ error: `Indica un rango valido de hasta ${WT04_EXPORT_MAX_HOURS} horas` });
   }
   try {
     if (!await verifyWt04ExportProof(req.get('x-wt04-export-proof'), from, to)) {
@@ -861,10 +863,12 @@ app.get(API_PREFIX + '/api/datos/crudos-wt04', async (req, res) => {
   }
   try {
     const [rows] = await pool.execute(
-      'SELECT * FROM mediciones WHERE equipo_id = ? AND fecha_creacion BETWEEN ? AND ? ORDER BY fecha_creacion ASC, id ASC LIMIT 20001',
+      `SELECT * FROM mediciones WHERE equipo_id = ? AND fecha_creacion BETWEEN ? AND ? ORDER BY fecha_creacion ASC, id ASC LIMIT ${WT04_EXPORT_MAX_ROWS + 1}`,
       [14, from, to],
     );
-    if (rows.length > 20000) return res.status(400).json({ error: 'Hay mas de 20000 lecturas; selecciona un rango mas corto' });
+    if (rows.length > WT04_EXPORT_MAX_ROWS) {
+      return res.status(400).json({ error: `Hay mas de ${WT04_EXPORT_MAX_ROWS} lecturas; selecciona un rango mas corto` });
+    }
     return res.json({ rows });
   } catch (error) {
     console.error('Error consultando datos crudos WT-04:', error);

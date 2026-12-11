@@ -8,6 +8,7 @@ const { after, test } = require('node:test');
 const mysql = require('mysql2/promise');
 
 const calls = [];
+let rawExportRows = [];
 const secondaryColumns = [
   'qm_liq_2', 'total_liq_2', 'densidad_liq_2',
   'temp_liq_2', 'driv_gain_liq_2', 'inv_liq_2',
@@ -22,6 +23,9 @@ mysql.createPool = () => ({
   },
   async execute(sql, params) {
     calls.push({ sql, params });
+    if (/SELECT \* FROM mediciones WHERE equipo_id = \? AND fecha_creacion BETWEEN/.test(sql)) {
+      return [rawExportRows];
+    }
     return [[]];
   },
 });
@@ -113,8 +117,8 @@ test('raw export requires a dashboard signature scoped to equipo 14, range and e
     const to = '2026-12-11T11:00:00.000Z';
     const range = `&from=${from}&to=${to}`;
     const now = Math.floor(Date.now() / 1000);
-    function proof(expiry) {
-      const payload = Buffer.from(`fluxcy:wt04-raw:v1\n14\n${from}\n${to}\n${expiry}`);
+    function proof(expiry, until = to) {
+      const payload = Buffer.from(`fluxcy:wt04-raw:v1\n14\n${from}\n${until}\n${expiry}`);
       return { 'x-wt04-export-proof': `${expiry}.${sign(null, payload, privateKey).toString('base64url')}` };
     }
     const headers = proof(now + 30);
@@ -126,6 +130,28 @@ test('raw export requires a dashboard signature scoped to equipo 14, range and e
     const response = await request(`${root}?equipo_id=14${range}`, { headers });
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), { rows: [] });
-    assert.equal(calls.findLast(({ sql }) => /LIMIT 20001/.test(sql)).params[0], 14);
-  } finally { global.fetch = fetchBefore; }
+    const until25h = '2026-12-12T11:00:00.000Z';
+    const extendedRange = `&from=${from}&to=${until25h}`;
+    const extendedHeaders = proof(now + 30, until25h);
+    rawExportRows = Array.from({ length: 25_000 }, (_, id) => ({ equipo_id: 14, id }));
+    const longExport = await request(`${root}?equipo_id=14${extendedRange}`, { headers: extendedHeaders });
+    assert.equal(longExport.status, 200);
+    assert.equal((await longExport.json()).rows.length, 25_000);
+    assert.deepEqual(calls.findLast(({ sql }) => /LIMIT 50001/.test(sql)).params, [14, new Date(from), new Date(until25h)]);
+
+    rawExportRows = Array(50_001).fill({ equipo_id: 14 });
+    const excessiveDensity = await request(`${root}?equipo_id=14${extendedRange}`, { headers: extendedHeaders });
+    assert.equal(excessiveDensity.status, 400);
+    assert.match((await excessiveDensity.json()).error, /50000 lecturas/);
+
+    const excessiveEnd = '2026-12-12T11:01:00.000Z';
+    const before = calls.length;
+    const excessiveRange = await request(`${root}?equipo_id=14&from=${from}&to=${excessiveEnd}`, { headers: proof(now + 30, excessiveEnd) });
+    assert.equal(excessiveRange.status, 400);
+    assert.match((await excessiveRange.json()).error, /25 horas/);
+    assert.equal(calls.length, before);
+  } finally {
+    rawExportRows = [];
+    global.fetch = fetchBefore;
+  }
 });
